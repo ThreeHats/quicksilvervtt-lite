@@ -33,12 +33,10 @@ interface ManifestJson {
   [key: string]: unknown;
 }
 
-const CORE_VERSION_STUBS: Record<string, string> = {
-  '11': '11.315',
-  '12': '12.331',
-  '13': '13.348',
-  '14': '14.0',
-};
+interface FoundryVersion {
+  full: string;   // e.g. "13.351"
+  major: string;  // e.g. "13"
+}
 
 // Default dnd5e system manifest per Foundry major version.
 // Override by providing a config file with a system.manifest field.
@@ -52,7 +50,17 @@ const DEFAULT_SYSTEM_MANIFESTS: Record<string, string> = {
 const DATA_DIR = process.env.FOUNDRY_DATA ?? '/data';
 const CONFIG_PATH = process.env.QUICKSILVER_CONFIG ?? '/foundry-config.json';
 const DEV_MODULES_DIR = '/dev-modules';
-const FOUNDRY_VERSION = (process.env.FOUNDRY_VERSION ?? '13').split('.')[0];
+// Foundry install dir (felddy unzips the release here). Override if relocated.
+const FOUNDRY_APP_DIR = process.env.FOUNDRY_APP_DIR ?? '/home/node/resources/app';
+
+// Read the installed Foundry version from its package.json — the single source
+// of truth. Our patch only runs after felddy finishes installing, so this file
+// always exists at this point; a missing/malformed file is a hard error.
+async function detectFoundryVersion(): Promise<FoundryVersion> {
+  const pkgPath = join(FOUNDRY_APP_DIR, 'package.json');
+  const { release } = JSON.parse(await readFile(pkgPath, 'utf8'));
+  return { full: `${release.generation}.${release.build}`, major: String(release.generation) };
+}
 
 async function signLicense() {
   const raw = (process.env.FOUNDRY_LICENSE_KEY ?? '').replace(/-/g, '').trim().toUpperCase();
@@ -106,12 +114,8 @@ async function signLicense() {
 }
 
 async function main() {
-  if (process.argv.includes('--sign-only')) {
-    await signLicense();
-    return;
-  }
-
-  console.log(`[quicksilver] Setting up Foundry data at ${DATA_DIR} (Foundry v${FOUNDRY_VERSION})`);
+  const version = await detectFoundryVersion();
+  console.log(`[quicksilver] Setting up Foundry data at ${DATA_DIR} (Foundry v${version.full})`);
 
   await signLicense();
 
@@ -130,7 +134,7 @@ async function main() {
     console.log(`[quicksilver] No config file at ${CONFIG_PATH}, using defaults`);
     config = {
       world: { id: defaultWorldId, title: 'My World', system: 'dnd5e' },
-      system: { manifest: DEFAULT_SYSTEM_MANIFESTS[FOUNDRY_VERSION] ?? DEFAULT_SYSTEM_MANIFESTS['13'] },
+      system: { manifest: DEFAULT_SYSTEM_MANIFESTS[version.major] ?? DEFAULT_SYSTEM_MANIFESTS['13'] },
       settings: { 'core.nue.shownTips': true },
     };
   }
@@ -146,9 +150,10 @@ async function main() {
 
   await installDevModules();
 
-  await createWorld(config.world, systemVersion);
-
-  if (config.settings && Object.keys(config.settings).length > 0) {
+  // Settings are written only when the world is first created — re-running on an
+  // existing world would duplicate entries and clobber in-game changes.
+  const created = await createWorld(config.world, systemVersion, version);
+  if (created && config.settings && Object.keys(config.settings).length > 0) {
     await writeSettings(config.world.id, config.settings);
   }
 
@@ -213,32 +218,32 @@ async function installDevModules() {
   }
 }
 
-async function createWorld(world: WorldConfig, systemVersion = '0') {
+// Returns true if the world was newly created, false if it already existed.
+async function createWorld(world: WorldConfig, systemVersion: string, version: FoundryVersion): Promise<boolean> {
   const worldDir = join(DATA_DIR, 'Data', 'worlds', world.id);
-  await mkdir(join(worldDir, 'data'), { recursive: true });
+  const worldJsonPath = join(worldDir, 'world.json');
 
-  // Use the exact running version so Foundry doesn't flag the world as
-  // UNVERIFIED_GENERATION and refuse to auto-launch it.
-  const coreVersion = process.env.FOUNDRY_VERSION ?? CORE_VERSION_STUBS[FOUNDRY_VERSION] ?? FOUNDRY_VERSION;
-  const worldJson = {
+  if (await pathExists(worldJsonPath)) {
+    console.log(`[quicksilver] World '${world.id}' already exists, skipping`);
+    return false;
+  }
+
+  await mkdir(join(worldDir, 'data'), { recursive: true });
+  await writeFile(worldJsonPath, JSON.stringify({
     id: world.id,
     title: world.title,
     system: world.system,
     description: world.description ?? '',
-    coreVersion,
-    compatibility: { minimum: FOUNDRY_VERSION, verified: coreVersion },
+    // Exact installed version so Foundry doesn't flag the world as
+    // UNVERIFIED_GENERATION and refuse to auto-launch it.
+    coreVersion: version.full,
+    compatibility: { minimum: version.major, verified: version.full },
     systemVersion,
     lastPlayed: null,
     playtime: 0,
-  };
-
-  const worldJsonPath = join(worldDir, 'world.json');
-  if (!await pathExists(worldJsonPath)) {
-    await writeFile(worldJsonPath, JSON.stringify(worldJson, null, 2));
-    console.log(`[quicksilver] Created world: ${world.id}`);
-  } else {
-    console.log(`[quicksilver] World '${world.id}' already exists, skipping world.json`);
-  }
+  }, null, 2));
+  console.log(`[quicksilver] Created world: ${world.id}`);
+  return true;
 }
 
 async function writeSettings(worldId: string, settings: Record<string, unknown>) {

@@ -1,37 +1,48 @@
 # quicksilvervtt-lite
 
-A Docker image for running [FoundryVTT](https://foundryvtt.com/) with automated world creation, system/module installation, and settings configuration.
+A Docker image for running [FoundryVTT](https://foundryvtt.com/) with fully automated setup — world creation, system and module installation, settings configuration, and EULA signing. No browser interaction required on first boot.
 
-Built on top of [felddy/foundryvtt](https://github.com/felddy/foundryvtt-docker), which handles Foundry download and license validation.
+Built on top of [felddy/foundryvtt](https://github.com/felddy/foundryvtt-docker), which handles the Foundry download.
 
 ## Quick Start
 
 ```bash
-cp foundry-config.example.json foundry-config.json
-# Edit foundry-config.json with your world/system/module preferences
-
-FOUNDRY_USERNAME=you@example.com \
-FOUNDRY_PASSWORD=yourpassword \
-FOUNDRY_ADMIN_KEY=adminpassword \
+cp .env.example .env
+# Fill in your Foundry credentials and admin key
 docker compose up -d
 ```
 
-Foundry will be available at `http://localhost:30000`.
+Foundry will be available at `http://localhost:30000` and boots directly into the configured world.
 
-On first startup, the setup script runs automatically and:
-1. Downloads and installs the configured system
-2. Downloads and installs any configured modules
-3. Copies any dev modules from `/dev-modules/`
-4. Creates the configured world
-5. Writes the configured settings to the world database
+On first startup the setup script automatically:
+1. Signs the software license (no EULA click required)
+2. Downloads and installs the configured system
+3. Downloads and installs any configured modules
+4. Copies any dev modules from `/dev-modules/`
+5. Creates the configured world
+6. Writes the configured settings to the world database
 
-On subsequent starts (if the data volume persists), setup is skipped.
+On subsequent starts setup is skipped (idempotent via a marker file in the volume).
 
 ## Configuration
 
-### `foundry-config.json`
+### `.env`
 
-Mount at `/foundry-config.json` (or override with `QUICKSILVER_CONFIG` env var).
+Copy `.env.example` to `.env` and fill in your details. The compose file picks it up automatically.
+
+```env
+FOUNDRY_USERNAME=you@example.com
+FOUNDRY_PASSWORD=yourpassword
+FOUNDRY_ADMIN_KEY=changeme
+
+FOUNDRY_WORLD=my-world
+FOUNDRY_VERSION=13.351
+FOUNDRY_PORT=30000
+```
+
+### `foundry-config.json` (optional)
+
+Without a config file, the image creates a world named after `FOUNDRY_WORLD` using dnd5e (version matched to the Foundry major version). To customise, mount a config file at `/foundry-config.json`:
 
 ```json
 {
@@ -53,15 +64,18 @@ Mount at `/foundry-config.json` (or override with `QUICKSILVER_CONFIG` env var).
 }
 ```
 
+Uncomment the volume mount in `docker-compose.yml` to use it.
+
 ### Environment Variables
 
 | Variable | Description | Default |
 |---|---|---|
-| `FOUNDRY_USERNAME` | Foundry account email (for download) | — |
+| `FOUNDRY_USERNAME` | Foundry account email | — |
 | `FOUNDRY_PASSWORD` | Foundry account password | — |
 | `FOUNDRY_ADMIN_KEY` | Admin password for this instance | — |
-| `FOUNDRY_WORLD` | World ID to auto-launch | — |
-| `FOUNDRY_VERSION` | Foundry major version (for world.json stubs) | `13` |
+| `FOUNDRY_WORLD` | World ID to auto-launch | `my-world` |
+| `FOUNDRY_VERSION` | Full Foundry version (e.g. `13.351`) | `13.351` |
+| `FOUNDRY_PORT` | Host port to expose Foundry on | `30000` |
 | `QUICKSILVER_CONFIG` | Path to config file inside container | `/foundry-config.json` |
 | `FOUNDRY_DATA` | Foundry data directory | `/data` |
 
@@ -76,32 +90,26 @@ volumes:
   - ./path/to/my-module/dist:/dev-modules/my-module:ro
 ```
 
-Any directory found in `/dev-modules/` is automatically copied into the Foundry modules directory before Foundry starts.
+Any directory under `/dev-modules/` is automatically copied into the Foundry modules directory before Foundry starts.
 
 ### Resetting Setup
 
-To force re-running setup (e.g., after changing `foundry-config.json`):
-
 ```bash
-docker compose down -v   # wipes all volumes — full reset including Foundry download
-# or for a softer reset, just remove the marker file from the volume
+docker compose down -v   # wipes all volumes and re-runs setup on next start
 ```
 
 ## Composing with Other Services
 
-See `docker-compose.relay.yml` for an example that adds the [Foundry REST API relay](https://github.com/ThreeHats/foundryvtt-rest-api-relay).
+See `docker-compose.relay.yml` for an example alongside the [Foundry REST API relay](https://github.com/ThreeHats/foundryvtt-rest-api-relay).
 
 ## Building Locally
 
 ```bash
-docker build --build-arg FOUNDRY_VERSION=13 -t quicksilvervtt-lite:13 .
+docker compose build
+# or directly:
+docker build --build-arg FOUNDRY_VERSION=13.351 -t quicksilvervtt-lite:13.351 .
 ```
 
-## Available Tags
+## Published Tags
 
-| Tag | Foundry Version |
-|---|---|
-| `latest`, `13` | Foundry v13 |
-| `12` | Foundry v12 |
-| `11` | Foundry v11 |
-| `14` | Foundry v14 |
+Images are tagged by full Foundry version (e.g. `13.351`) and published to Docker Hub as `threehats/quicksilvervtt-lite`.
