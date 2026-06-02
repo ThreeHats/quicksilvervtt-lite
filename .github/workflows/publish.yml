@@ -3,16 +3,18 @@ name: Build and Publish
 on:
   push:
     tags:
-      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
 
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        # Per-Foundry-version images: each pins felddy to a Foundry version so
-        # the bundled Node version matches. Update these as Foundry releases.
-        foundry_version: ["11.315", "12.331", "13.351", "14.363"]
+        # Foundry MAJOR versions only — felddy keeps each major tag pointed at its
+        # latest build, so there are no full version numbers to maintain here. The
+        # exact build is resolved from the felddy image at build time (below).
+        major: ["11", "12", "13", "14"]
     steps:
       - uses: actions/checkout@v4
 
@@ -25,19 +27,46 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Extract release version from tag
-        id: version
-        run: echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+      # Read the exact Foundry build that felddy:${major} currently resolves to,
+      # so we can tag the image with both the major and the full version.
+      - name: Resolve full Foundry version
+        id: resolve
+        run: |
+          docker pull -q "felddy/foundryvtt:${{ matrix.major }}"
+          FULL=$(docker inspect "felddy/foundryvtt:${{ matrix.major }}" \
+            --format '{{range .Config.Env}}{{println .}}{{end}}' \
+            | sed -n 's/^FOUNDRY_VERSION=//p')
+          if [ -z "$FULL" ]; then echo "Could not resolve full version" >&2; exit 1; fi
+          echo "full=$FULL" >> "$GITHUB_OUTPUT"
+          echo "Resolved felddy:${{ matrix.major }} -> $FULL"
 
-      - name: Build and push image for Foundry ${{ matrix.foundry_version }}
+      # Build the tag list: always :major and :full; add release-suffixed tags
+      # only when triggered by a version tag push.
+      - name: Compute image tags
+        id: tags
+        run: |
+          REPO=threehats/quicksilvervtt-lite
+          MAJOR=${{ matrix.major }}
+          FULL=${{ steps.resolve.outputs.full }}
+          {
+            echo "tags<<EOF"
+            echo "$REPO:$MAJOR"
+            echo "$REPO:$FULL"
+            if [ "${{ github.ref_type }}" = "tag" ]; then
+              REL=${GITHUB_REF#refs/tags/}
+              echo "$REPO:$MAJOR-$REL"
+              echo "$REPO:$FULL-$REL"
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push (Foundry ${{ matrix.major }})
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
           build-args: |
-            FOUNDRY_VERSION=${{ matrix.foundry_version }}
-          tags: |
-            threehats/quicksilvervtt-lite:${{ matrix.foundry_version }}
-            threehats/quicksilvervtt-lite:${{ matrix.foundry_version }}-${{ steps.version.outputs.version }}
-          cache-from: type=gha,scope=foundry-${{ matrix.foundry_version }}
-          cache-to: type=gha,mode=max,scope=foundry-${{ matrix.foundry_version }}
+            FOUNDRY_VERSION=${{ matrix.major }}
+          tags: ${{ steps.tags.outputs.tags }}
+          cache-from: type=gha,scope=foundry-${{ matrix.major }}
+          cache-to: type=gha,mode=max,scope=foundry-${{ matrix.major }}

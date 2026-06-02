@@ -105,15 +105,22 @@ See `docker-compose.relay.yml` for an example alongside the [Foundry REST API re
 ## Building Locally
 
 ```bash
-FOUNDRY_VERSION=13.351 docker compose build
-# or directly:
+# Latest build of a Foundry major:
+FOUNDRY_VERSION=13 docker compose build
+# Or pin an exact build:
 docker build --build-arg FOUNDRY_VERSION=13.351 -t quicksilvervtt-lite:13.351 .
 ```
 
+`FOUNDRY_VERSION` (build arg) is the felddy base tag — a major like `13` (tracks that major's latest build) or a full version like `13.351` (pins an exact build). Either keeps Node matched to Foundry.
+
 ## Published Tags
 
-Images are published per Foundry version to Docker Hub as `threehats/quicksilvervtt-lite`, tagged by Foundry version (e.g. `13.351`) and pinned with the release version (e.g. `13.351-0.1.0`).
+Published to Docker Hub as `threehats/quicksilvervtt-lite`. CI builds one image per Foundry **major** (`11`–`14`); each is tagged both ways so you can float or pin:
 
-The base image is pinned per Foundry version because felddy bundles a specific Node.js version with each Foundry release (Foundry 13 → Node 22, Foundry 14 → Node 24). Pinning keeps Node matched to Foundry and avoids felddy's version-mismatch warning.
+| Tag | Meaning |
+|---|---|
+| `13` | Latest Foundry 13.x build (floating) |
+| `13.351` | The exact build that `13` currently resolves to |
+| `13-1.0.0` / `13.351-1.0.0` | Pinned to a specific quicksilvervtt-lite release |
 
-`FOUNDRY_VERSION` selects the image to build/run and must be a full version (e.g. `13.351`), matching an available [felddy/foundryvtt tag](https://hub.docker.com/r/felddy/foundryvtt/tags).
+The base is pinned per major because felddy bundles a specific Node.js version with each Foundry release (Foundry 13 → Node 22, Foundry 14 → Node 24) — pinning keeps Node matched and avoids felddy's version-mismatch warning. The full version in the tag is resolved automatically at build time from the felddy major tag, so there are no version numbers to maintain. Rebuilds happen on release tags and via manual workflow dispatch.

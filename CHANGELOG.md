@@ -14,7 +14,7 @@
 - Dev module injection via `/dev-modules/{moduleId}/` volume mount
 - Foundry version detected from the installed `package.json` (single source of truth) and written to `world.json` so the world always passes the auto-launch generation check
 - Idempotent setup — every step self-guards (license skips if signed, packages skip if present, settings written only when the world is first created); safe to re-run with no marker file
-- Per-Foundry-version images — the felddy base is pinned per Foundry version (`FOUNDRY_VERSION` build arg) so the bundled Node.js version matches what each Foundry version expects, avoiding felddy's version-mismatch warning
+- Per-Foundry-version images — the felddy base is pinned per Foundry version (`FOUNDRY_VERSION` build arg, a major like `13` or a full build like `13.351`) so the bundled Node.js version matches what each Foundry version expects, avoiding felddy's version-mismatch warning
 - `docker-compose.yml` for standalone use
 - `docker-compose.relay.yml` example alongside the Foundry REST API relay
-- GitHub Actions workflow to build and publish per-Foundry-version images to `threehats/quicksilvervtt-lite` (tagged by Foundry version + release version) on version tags
+- GitHub Actions workflow publishing one image per Foundry major (`11`–`14`) to `threehats/quicksilvervtt-lite`. The exact build is resolved from the felddy major tag at build time, and each image is tagged by major (`13`), full version (`13.351`), and release-pinned variants (`13-1.0.0`, `13.351-1.0.0`) — no hardcoded version numbers to maintain. Triggered by release tags and manual workflow dispatch.

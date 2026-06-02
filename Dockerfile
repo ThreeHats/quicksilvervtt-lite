@@ -22,7 +22,9 @@
 #   /foundry-config.json     — configuration file (mount read-only)
 #   /dev-modules/{moduleId}/ — local module builds to install (mount read-only)
 
-ARG FOUNDRY_VERSION=13.351
+# felddy base tag — a major (e.g. "13", tracks that major's latest build) or a
+# full version (e.g. "13.351", pins an exact build). Either keeps Node matched.
+ARG FOUNDRY_VERSION=13
 
 # ── Build stage ───────────────────────────────────────────────────────────────
 # Install the setup script's dependencies and compile its TypeScript. classic-level
