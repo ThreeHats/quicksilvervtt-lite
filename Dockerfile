@@ -3,26 +3,26 @@
 # quicksilvervtt-lite — Foundry VTT with automated world/module/settings configuration.
 # Extends felddy/foundryvtt, which handles license validation and Foundry download.
 #
-# Build args:
-#   FOUNDRY_VERSION  — major or full Foundry version tag for the base image (default: 13)
+# This image is Foundry-version-agnostic: felddy downloads Foundry at runtime based
+# on the FOUNDRY_VERSION env var, and the setup script detects the installed version
+# from its package.json. A single image runs any supported Foundry version.
 #
 # Runtime env vars (passed through to felddy):
 #   FOUNDRY_USERNAME / FOUNDRY_PASSWORD  — Foundry account credentials for download
 #   FOUNDRY_ADMIN_KEY                    — admin password for the Foundry instance
 #   FOUNDRY_WORLD                        — world ID to auto-launch on startup
+#   FOUNDRY_VERSION                      — full Foundry version to download (e.g. 13.351)
 #
 # Quicksilver-specific env vars:
 #   QUICKSILVER_CONFIG  — path to foundry-config.json inside the container (default: /foundry-config.json)
 #   FOUNDRY_DATA        — Foundry data directory (default: /data, matches felddy)
-#   FOUNDRY_VERSION     — major version number for world.json stubs (default: 13)
 #
 # Volumes:
 #   /data                    — Foundry data directory (persistent)
 #   /foundry-config.json     — configuration file (mount read-only)
 #   /dev-modules/{moduleId}/ — local module builds to install (mount read-only)
 
-ARG FOUNDRY_VERSION=13.351
-FROM felddy/foundryvtt:${FOUNDRY_VERSION}
+FROM felddy/foundryvtt:release
 
 USER root
 

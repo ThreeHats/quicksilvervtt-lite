@@ -8,9 +8,6 @@ on:
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        foundry_version: ["11", "12", "13", "14"]
     steps:
       - uses: actions/checkout@v4
 
@@ -27,27 +24,15 @@ jobs:
         id: version
         run: echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
 
-      - name: Build and push image for Foundry v${{ matrix.foundry_version }}
+      # Single version-agnostic image. The Foundry version is selected at runtime
+      # via the FOUNDRY_VERSION env var, so there is no per-Foundry-version matrix.
+      - name: Build and push
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
-          build-args: |
-            FOUNDRY_VERSION=${{ matrix.foundry_version }}
-          tags: |
-            threehats/quicksilvervtt-lite:${{ matrix.foundry_version }}
-            threehats/quicksilvervtt-lite:${{ matrix.foundry_version }}-${{ steps.version.outputs.version }}
-          cache-from: type=gha,scope=foundry-${{ matrix.foundry_version }}
-          cache-to: type=gha,mode=max,scope=foundry-${{ matrix.foundry_version }}
-
-      - name: Tag latest for Foundry v13
-        if: matrix.foundry_version == '13'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          build-args: |
-            FOUNDRY_VERSION=13
           tags: |
             threehats/quicksilvervtt-lite:latest
-          cache-from: type=gha,scope=foundry-13
+            threehats/quicksilvervtt-lite:${{ steps.version.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

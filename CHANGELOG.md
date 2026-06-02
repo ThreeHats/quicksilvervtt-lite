@@ -15,6 +15,7 @@
 - Foundry version detected from the installed `package.json` (single source of truth) and written to `world.json` so the world always passes the auto-launch generation check
 - Idempotent setup — every step self-guards (license skips if signed, packages skip if present, settings written only when the world is first created); safe to re-run with no marker file
 - Stable container hostname (`quicksilvervtt-lite`) so the signed license persists across container restarts
+- Version-agnostic image — a single image runs any supported Foundry version, selected at runtime via `FOUNDRY_VERSION` (felddy downloads it); no per-Foundry-version image tags to maintain
 - `docker-compose.yml` for standalone use
 - `docker-compose.relay.yml` example alongside the Foundry REST API relay
-- GitHub Actions workflow to build and publish images to `threehats/quicksilvervtt-lite` on version tags
+- GitHub Actions workflow to build and publish a single image to `threehats/quicksilvervtt-lite` (`latest` + release version) on version tags

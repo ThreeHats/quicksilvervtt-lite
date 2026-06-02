@@ -107,9 +107,9 @@ See `docker-compose.relay.yml` for an example alongside the [Foundry REST API re
 ```bash
 docker compose build
 # or directly:
-docker build --build-arg FOUNDRY_VERSION=13.351 -t quicksilvervtt-lite:13.351 .
+docker build -t quicksilvervtt-lite:latest .
 ```
 
 ## Published Tags
 
-Images are tagged by full Foundry version (e.g. `13.351`) and published to Docker Hub as `threehats/quicksilvervtt-lite`.
+A single version-agnostic image is published to Docker Hub as `threehats/quicksilvervtt-lite`, tagged `latest` and by release version (e.g. `0.1.0`). The Foundry version is **not** baked into the image — it is chosen at runtime via `FOUNDRY_VERSION`, so one image runs any supported Foundry version.

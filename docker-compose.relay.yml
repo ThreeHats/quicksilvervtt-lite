@@ -15,13 +15,13 @@
 
 services:
   foundry:
-    image: threehats/quicksilvervtt-lite:${FOUNDRY_VERSION:-13}
+    image: threehats/quicksilvervtt-lite:latest
     environment:
       - FOUNDRY_USERNAME
       - FOUNDRY_PASSWORD
       - FOUNDRY_ADMIN_KEY
       - FOUNDRY_WORLD=${FOUNDRY_WORLD:-my-world}
-      - FOUNDRY_VERSION=${FOUNDRY_VERSION:-13}
+      - FOUNDRY_VERSION=${FOUNDRY_VERSION:-13.351}
     volumes:
       - foundry-data:/data
       - ./foundry-config.json:/foundry-config.json:ro
