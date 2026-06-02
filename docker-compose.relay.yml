@@ -1,0 +1,62 @@
+# quicksilvervtt-lite — example with Foundry REST API relay
+#
+# Required environment variables:
+#   FOUNDRY_USERNAME          — Foundry account email
+#   FOUNDRY_PASSWORD          — Foundry account password
+#   FOUNDRY_ADMIN_KEY         — Admin password for this instance
+#   CREDENTIALS_ENCRYPTION_KEY — AES-256 key for relay: openssl rand -hex 32
+#   ADMIN_JWT_SECRET           — JWT secret for relay admin: openssl rand -base64 32
+#
+# Optional:
+#   MODULE_SOURCE_PATH         — host path to built REST API module (dist/)
+#
+# The REST API module inside Foundry will connect to the relay at http://relay:3010.
+# From outside Docker: relay API is at http://localhost:3010.
+
+services:
+  foundry:
+    image: threehats/quicksilvervtt-lite:${FOUNDRY_VERSION:-13}
+    environment:
+      - FOUNDRY_USERNAME
+      - FOUNDRY_PASSWORD
+      - FOUNDRY_ADMIN_KEY
+      - FOUNDRY_WORLD=${FOUNDRY_WORLD:-my-world}
+      - FOUNDRY_VERSION=${FOUNDRY_VERSION:-13}
+    volumes:
+      - foundry-data:/data
+      - ./foundry-config.json:/foundry-config.json:ro
+      # Mount the REST API module build (set MODULE_SOURCE_PATH to your dist/ path):
+      - ${MODULE_SOURCE_PATH:-./module-placeholder}:/dev-modules/foundry-rest-api:ro
+    ports:
+      - "${FOUNDRY_PORT:-30000}:30000"
+    depends_on:
+      relay:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:30000/api/status"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 120s
+
+  relay:
+    image: threehats/foundryvtt-rest-api-relay:latest
+    environment:
+      - DB_TYPE=sqlite
+      - CREDENTIALS_ENCRYPTION_KEY
+      - ADMIN_JWT_SECRET
+    volumes:
+      - relay-data:/app/data
+    ports:
+      - "${RELAY_PORT:-3010}:3010"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3010/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+volumes:
+  foundry-data:
+  relay-data:

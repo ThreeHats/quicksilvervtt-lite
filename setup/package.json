@@ -1,0 +1,15 @@
+{
+  "name": "quicksilvervtt-lite-setup",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Setup script for quicksilvervtt-lite Docker image",
+  "dependencies": {
+    "classic-level": "^1.4.1",
+    "unzipper": "^0.12.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/unzipper": "^0.10.10",
+    "typescript": "^5.8.0"
+  }
+}

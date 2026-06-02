@@ -1,0 +1,326 @@
+import { ClassicLevel } from 'classic-level';
+import unzipper from 'unzipper';
+import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
+import { mkdir, cp, readdir, stat, readFile, writeFile, rm } from 'fs/promises';
+import { join } from 'path';
+import { hostname as osHostname } from 'os';
+import { randomBytes } from 'crypto';
+
+interface WorldConfig {
+  id: string;
+  title: string;
+  system: string;
+  description?: string;
+}
+
+interface PackageConfig {
+  manifest: string;
+}
+
+interface Config {
+  world: WorldConfig;
+  system?: PackageConfig;
+  modules?: PackageConfig[];
+  settings?: Record<string, unknown>;
+}
+
+interface ManifestJson {
+  id?: string;
+  name?: string;
+  version?: string;
+  download?: string;
+  [key: string]: unknown;
+}
+
+const CORE_VERSION_STUBS: Record<string, string> = {
+  '11': '11.315',
+  '12': '12.331',
+  '13': '13.348',
+  '14': '14.0',
+};
+
+// Default dnd5e system manifest per Foundry major version.
+// Override by providing a config file with a system.manifest field.
+const DEFAULT_SYSTEM_MANIFESTS: Record<string, string> = {
+  '11': 'https://github.com/foundryvtt/dnd5e/releases/download/release-2.4.1/system.json',
+  '12': 'https://github.com/foundryvtt/dnd5e/releases/download/release-4.3.8/system.json',
+  '13': 'https://github.com/foundryvtt/dnd5e/releases/download/release-5.0.4/system.json',
+  '14': 'https://github.com/foundryvtt/dnd5e/releases/download/release-5.0.4/system.json',
+};
+
+const DATA_DIR = process.env.FOUNDRY_DATA ?? '/data';
+const CONFIG_PATH = process.env.QUICKSILVER_CONFIG ?? '/foundry-config.json';
+const DEV_MODULES_DIR = '/dev-modules';
+const FOUNDRY_VERSION = (process.env.FOUNDRY_VERSION ?? '13').split('.')[0];
+
+async function signLicense() {
+  const raw = (process.env.FOUNDRY_LICENSE_KEY ?? '').replace(/-/g, '').trim().toUpperCase();
+  if (!raw || !/^[A-Z0-9]{24}$/.test(raw)) {
+    console.log('[quicksilver] FOUNDRY_LICENSE_KEY not set, skipping auto-sign (EULA click required on first run)');
+    return;
+  }
+
+  const configDir = join(DATA_DIR, 'Config');
+  const licensePath = join(configDir, 'license.json');
+
+  try {
+    const existing = JSON.parse(await readFile(licensePath, 'utf8'));
+    if (existing.signature) {
+      console.log('[quicksilver] License already signed');
+      return;
+    }
+  } catch { /* file absent — proceed */ }
+
+  const host = osHostname();
+  const body = JSON.stringify({ host, license: raw, version: '11.293' });
+
+  console.log(`[quicksilver] Signing license for host "${host}"...`);
+  let data: { signature?: string; status?: string; message?: string };
+  try {
+    const res = await fetch('https://api.foundryvtt.com/_api/license/sign/', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'APIKey:foundryvtt_hkmg5t4zxc092e31mkfbg3' },
+      body,
+    });
+    data = await res.json() as typeof data;
+  } catch (err) {
+    console.warn('[quicksilver] License signing request failed:', err);
+    return;
+  }
+
+  if (!data.signature) {
+    console.warn('[quicksilver] License signing failed:', data.message ?? 'no signature returned');
+    return;
+  }
+
+  await mkdir(configDir, { recursive: true });
+  await writeFile(licensePath, JSON.stringify({
+    host,
+    license: raw,
+    version: '11.293',
+    time: new Date().toISOString(),
+    signature: data.signature,
+  }, null, 2));
+  console.log('[quicksilver] License signed and saved — Foundry will start without the EULA page');
+}
+
+async function main() {
+  if (process.argv.includes('--sign-only')) {
+    await signLicense();
+    return;
+  }
+
+  console.log(`[quicksilver] Setting up Foundry data at ${DATA_DIR} (Foundry v${FOUNDRY_VERSION})`);
+
+  await signLicense();
+
+  // FOUNDRY_WORLD env var (set by the compose file) is used as fallback world id
+  // so the default world matches what felddy will try to auto-launch.
+  const defaultWorldId = (process.env.FOUNDRY_WORLD ?? 'world').trim();
+
+  let config: Config;
+  try {
+    // If the host file doesn't exist, Docker bind-mounts a directory instead.
+    // Guard against that by checking it's actually a regular file.
+    const s = await stat(CONFIG_PATH).catch(() => null);
+    if (!s?.isFile()) throw new Error('not a file');
+    config = JSON.parse(await readFile(CONFIG_PATH, 'utf8')) as Config;
+  } catch {
+    console.log(`[quicksilver] No config file at ${CONFIG_PATH}, using defaults`);
+    config = {
+      world: { id: defaultWorldId, title: 'My World', system: 'dnd5e' },
+      system: { manifest: DEFAULT_SYSTEM_MANIFESTS[FOUNDRY_VERSION] ?? DEFAULT_SYSTEM_MANIFESTS['13'] },
+      settings: { 'core.nue.shownTips': true },
+    };
+  }
+
+  let systemVersion = '0';
+  if (config.system?.manifest) {
+    systemVersion = await installPackage(config.system.manifest, 'system') ?? '0';
+  }
+
+  for (const mod of config.modules ?? []) {
+    await installPackage(mod.manifest, 'module');
+  }
+
+  await installDevModules();
+
+  await createWorld(config.world, systemVersion);
+
+  if (config.settings && Object.keys(config.settings).length > 0) {
+    await writeSettings(config.world.id, config.settings);
+  }
+
+  console.log('[quicksilver] Setup complete');
+}
+
+async function installPackage(manifestUrl: string, type: 'system' | 'module'): Promise<string | null> {
+  console.log(`[quicksilver] Fetching ${type} manifest: ${manifestUrl}`);
+  let manifest: ManifestJson;
+  try {
+    const res = await fetch(manifestUrl);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    manifest = (await res.json()) as ManifestJson;
+  } catch (err) {
+    console.error(`[quicksilver] Failed to fetch manifest ${manifestUrl}: ${err}`);
+    return null;
+  }
+
+  const id = manifest.id ?? manifest.name;
+  if (!id) {
+    console.error(`[quicksilver] Manifest missing id/name field: ${manifestUrl}`);
+    return null;
+  }
+
+  const subDir = type === 'system' ? 'systems' : 'modules';
+  const targetDir = join(DATA_DIR, 'Data', subDir, id);
+
+  if (await pathExists(targetDir)) {
+    console.log(`[quicksilver] ${type} '${id}' already present, skipping`);
+    return manifest.version ?? null;
+  }
+
+  const downloadUrl = manifest.download;
+  if (!downloadUrl) {
+    console.error(`[quicksilver] Manifest for '${id}' has no download URL`);
+    return null;
+  }
+
+  console.log(`[quicksilver] Downloading ${type} '${id}' from ${downloadUrl}`);
+  await downloadAndExtract(downloadUrl, targetDir);
+  console.log(`[quicksilver] Installed ${type}: ${id} v${manifest.version ?? '?'}`);
+  return manifest.version ?? null;
+}
+
+async function installDevModules() {
+  let entries: string[];
+  try {
+    entries = await readdir(DEV_MODULES_DIR);
+  } catch {
+    return; // /dev-modules not mounted
+  }
+
+  for (const entry of entries) {
+    const src = join(DEV_MODULES_DIR, entry);
+    const s = await stat(src).catch(() => null);
+    if (!s?.isDirectory()) continue;
+
+    const dst = join(DATA_DIR, 'Data', 'modules', entry);
+    await mkdir(dst, { recursive: true });
+    await cp(src, dst, { recursive: true, force: true });
+    console.log(`[quicksilver] Installed dev module: ${entry}`);
+  }
+}
+
+async function createWorld(world: WorldConfig, systemVersion = '0') {
+  const worldDir = join(DATA_DIR, 'Data', 'worlds', world.id);
+  await mkdir(join(worldDir, 'data'), { recursive: true });
+
+  // Use the exact running version so Foundry doesn't flag the world as
+  // UNVERIFIED_GENERATION and refuse to auto-launch it.
+  const coreVersion = process.env.FOUNDRY_VERSION ?? CORE_VERSION_STUBS[FOUNDRY_VERSION] ?? FOUNDRY_VERSION;
+  const worldJson = {
+    id: world.id,
+    title: world.title,
+    system: world.system,
+    description: world.description ?? '',
+    coreVersion,
+    compatibility: { minimum: FOUNDRY_VERSION, verified: coreVersion },
+    systemVersion,
+    lastPlayed: null,
+    playtime: 0,
+  };
+
+  const worldJsonPath = join(worldDir, 'world.json');
+  if (!await pathExists(worldJsonPath)) {
+    await writeFile(worldJsonPath, JSON.stringify(worldJson, null, 2));
+    console.log(`[quicksilver] Created world: ${world.id}`);
+  } else {
+    console.log(`[quicksilver] World '${world.id}' already exists, skipping world.json`);
+  }
+}
+
+async function writeSettings(worldId: string, settings: Record<string, unknown>) {
+  const dbPath = join(DATA_DIR, 'Data', 'worlds', worldId, 'data', 'settings');
+  await mkdir(dbPath, { recursive: true });
+
+  const db = new ClassicLevel(dbPath, { valueEncoding: 'utf8' });
+  const now = Date.now();
+  const stats = {
+    compendiumSource: null,
+    duplicateSource: null,
+    exportSource: null,
+    coreVersion: null,
+    systemId: null,
+    systemVersion: null,
+    createdTime: now,
+    modifiedTime: now,
+    lastModifiedBy: null,
+  };
+
+  const batch = db.batch();
+  for (const [key, value] of Object.entries(settings)) {
+    const id = generateFoundryId();
+    const storedValue = JSON.stringify(value);
+    const doc = { key, user: null, value: storedValue, _id: id, _stats: stats };
+    batch.put(`!settings!${id}`, JSON.stringify(doc));
+  }
+  await batch.write();
+  await db.close();
+
+  console.log(`[quicksilver] Wrote ${Object.keys(settings).length} settings for world '${worldId}'`);
+}
+
+// Foundry uses 16-char base62 IDs (matching foundry.utils.randomID())
+function generateFoundryId(): string {
+  const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+  const bytes = randomBytes(16);
+  return Array.from(bytes).map(b => chars[b % chars.length]).join('');
+}
+
+async function downloadAndExtract(url: string, targetDir: string) {
+  const tmpDir = `${targetDir}.tmp`;
+  await mkdir(tmpDir, { recursive: true });
+
+  try {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Failed to download ${url}: HTTP ${res.status}`);
+
+    const nodeStream = Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]);
+    await pipeline(nodeStream, unzipper.Extract({ path: tmpDir }));
+
+    // Zip may extract to a subdirectory (e.g. dnd5e/) — find where manifest lives
+    const manifestDir = await findManifestDir(tmpDir);
+    await mkdir(join(targetDir, '..'), { recursive: true });
+    await cp(manifestDir, targetDir, { recursive: true });
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+async function findManifestDir(dir: string): Promise<string> {
+  for (const name of ['module.json', 'system.json']) {
+    if (await pathExists(join(dir, name))) return dir;
+  }
+  // Check one level of subdirectories
+  const entries = await readdir(dir).catch(() => [] as string[]);
+  for (const entry of entries) {
+    const subdir = join(dir, entry);
+    const s = await stat(subdir).catch(() => null);
+    if (!s?.isDirectory()) continue;
+    for (const name of ['module.json', 'system.json']) {
+      if (await pathExists(join(subdir, name))) return subdir;
+    }
+  }
+  throw new Error(`No module.json or system.json found in ${dir}`);
+}
+
+async function pathExists(p: string): Promise<boolean> {
+  return stat(p).then(() => true).catch(() => false);
+}
+
+main().catch(err => {
+  console.error('[quicksilver] Setup failed:', err);
+  process.exit(1);
+});

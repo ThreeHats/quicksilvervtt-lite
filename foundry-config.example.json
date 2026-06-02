@@ -1,0 +1,23 @@
+{
+  "world": {
+    "id": "my-world",
+    "title": "My World",
+    "system": "dnd5e",
+    "description": ""
+  },
+  "system": {
+    "manifest": "https://github.com/foundryvtt/dnd5e/releases/download/release-5.0.4/system.json"
+  },
+  "modules": [
+    {
+      "comment": "Add module manifest URLs here",
+      "manifest": "https://github.com/example/some-module/releases/latest/download/module.json"
+    }
+  ],
+  "settings": {
+    "core.moduleConfiguration": {
+      "some-module": true
+    },
+    "some-module.someSettingKey": "some-value"
+  }
+}

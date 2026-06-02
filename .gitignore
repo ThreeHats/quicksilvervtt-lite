@@ -1,0 +1,6 @@
+node_modules/
+setup/dist/
+.env
+!.env.example
+data/
+foundry-config.json
