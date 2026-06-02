@@ -105,11 +105,15 @@ See `docker-compose.relay.yml` for an example alongside the [Foundry REST API re
 ## Building Locally
 
 ```bash
-docker compose build
+FOUNDRY_VERSION=13.351 docker compose build
 # or directly:
-docker build -t quicksilvervtt-lite:latest .
+docker build --build-arg FOUNDRY_VERSION=13.351 -t quicksilvervtt-lite:13.351 .
 ```
 
 ## Published Tags
 
-A single version-agnostic image is published to Docker Hub as `threehats/quicksilvervtt-lite`, tagged `latest` and by release version (e.g. `0.1.0`). The Foundry version is **not** baked into the image — it is chosen at runtime via `FOUNDRY_VERSION`, so one image runs any supported Foundry version.
+Images are published per Foundry version to Docker Hub as `threehats/quicksilvervtt-lite`, tagged by Foundry version (e.g. `13.351`) and pinned with the release version (e.g. `13.351-0.1.0`).
+
+The base image is pinned per Foundry version because felddy bundles a specific Node.js version with each Foundry release (Foundry 13 → Node 22, Foundry 14 → Node 24). Pinning keeps Node matched to Foundry and avoids felddy's version-mismatch warning.
+
+`FOUNDRY_VERSION` selects the image to build/run and must be a full version (e.g. `13.351`), matching an available [felddy/foundryvtt tag](https://hub.docker.com/r/felddy/foundryvtt/tags).

@@ -3,15 +3,15 @@
 # quicksilvervtt-lite — Foundry VTT with automated world/module/settings configuration.
 # Extends felddy/foundryvtt, which handles license validation and Foundry download.
 #
-# This image is Foundry-version-agnostic: felddy downloads Foundry at runtime based
-# on the FOUNDRY_VERSION env var, and the setup script detects the installed version
-# from its package.json. A single image runs any supported Foundry version.
+# The base image is pinned to a specific Foundry version (FOUNDRY_VERSION build arg)
+# so felddy's bundled Node version matches what that Foundry version expects. This
+# is why images are published per Foundry version rather than as a single tag.
 #
 # Runtime env vars (passed through to felddy):
 #   FOUNDRY_USERNAME / FOUNDRY_PASSWORD  — Foundry account credentials for download
 #   FOUNDRY_ADMIN_KEY                    — admin password for the Foundry instance
 #   FOUNDRY_WORLD                        — world ID to auto-launch on startup
-#   FOUNDRY_VERSION                      — full Foundry version to download (e.g. 13.351)
+#   FOUNDRY_TELEMETRY                    — set to "true" to enable telemetry (default: false)
 #
 # Quicksilver-specific env vars:
 #   QUICKSILVER_CONFIG  — path to foundry-config.json inside the container (default: /foundry-config.json)
@@ -22,38 +22,34 @@
 #   /foundry-config.json     — configuration file (mount read-only)
 #   /dev-modules/{moduleId}/ — local module builds to install (mount read-only)
 
-FROM felddy/foundryvtt:release
+ARG FOUNDRY_VERSION=13.351
 
-USER root
+# ── Build stage ───────────────────────────────────────────────────────────────
+# Install the setup script's dependencies and compile its TypeScript. classic-level
+# ships N-API prebuilds, so its binary is ABI-stable across Node versions — the
+# builder's Node version does not need to match the runtime's, and no native
+# toolchain is required.
+FROM node:22-bookworm AS builder
 
-# Install build tools needed for native npm packages (classic-level requires node-gyp).
-# These are removed after npm install to keep the image lean.
-RUN if command -v apt-get > /dev/null 2>&1; then \
-      apt-get update && apt-get install -y --no-install-recommends python3 make g++ \
-      && rm -rf /var/lib/apt/lists/*; \
-    elif command -v apk > /dev/null 2>&1; then \
-      apk add --no-cache python3 make g++ linux-headers; \
-    fi
-
-# Install setup script dependencies and compile TypeScript
 WORKDIR /quicksilver/setup
 COPY setup/package.json setup/package-lock.json* ./
 RUN npm ci
-
 COPY setup/setup.ts setup/tsconfig.json ./
 RUN npx tsc
 
-# Remove build tools (compiled .node file statically links LevelDB — no runtime deps)
-RUN if command -v apt-get > /dev/null 2>&1; then \
-      apt-get purge -y python3 make g++ && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*; \
-    elif command -v apk > /dev/null 2>&1; then \
-      apk del python3 make g++ linux-headers; \
-    fi
+# ── Runtime stage ─────────────────────────────────────────────────────────────
+# felddy pinned to the target Foundry version: its baked version matches the
+# version it downloads, so there is no version-mismatch warning, and its Node
+# version is the one that Foundry version expects.
+FROM felddy/foundryvtt:${FOUNDRY_VERSION}
 
-# Default telemetry to false — prevents the data-sharing dialog on first run.
-RUN node -e "var f='/home/node/set_options.js',fs=require('fs'),c=fs.readFileSync(f,'utf8');fs.writeFileSync(f,c.replace('process.env.FOUNDRY_TELEMETRY || null','false'));"
+USER root
 
-# Copy patch script (sourced by felddy entrypoint before Foundry starts)
+# Compiled setup script + its node_modules (classic-level N-API prebuild, unzipper)
+COPY --from=builder /quicksilver/setup/node_modules /quicksilver/setup/node_modules
+COPY --from=builder /quicksilver/setup/dist /quicksilver/setup/dist
+
+# Patch script sourced by felddy's entrypoint after Foundry is installed
 COPY patches/ /quicksilver/patches/
 RUN chmod +x /quicksilver/patches/*.sh
 
@@ -61,6 +57,10 @@ RUN chmod +x /quicksilver/patches/*.sh
 ENV CONTAINER_PATCHES=/quicksilver/patches
 ENV QUICKSILVER_CONFIG=/foundry-config.json
 ENV FOUNDRY_DATA=/data
+# Disable telemetry by default — prevents the data-sharing dialog on first run.
+# Foundry treats any non-null value as "decided" and only true (strict) as on,
+# so this works across felddy versions regardless of how they coerce the value.
+ENV FOUNDRY_TELEMETRY=false
 
 # Restore the base image's working directory so its ./entrypoint.sh resolves correctly
 WORKDIR /home/node

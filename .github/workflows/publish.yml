@@ -8,6 +8,11 @@ on:
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # Per-Foundry-version images: each pins felddy to a Foundry version so
+        # the bundled Node version matches. Update these as Foundry releases.
+        foundry_version: ["11.315", "12.331", "13.351", "14.363"]
     steps:
       - uses: actions/checkout@v4
 
@@ -20,19 +25,19 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Extract version from tag
+      - name: Extract release version from tag
         id: version
         run: echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
 
-      # Single version-agnostic image. The Foundry version is selected at runtime
-      # via the FOUNDRY_VERSION env var, so there is no per-Foundry-version matrix.
-      - name: Build and push
+      - name: Build and push image for Foundry ${{ matrix.foundry_version }}
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
+          build-args: |
+            FOUNDRY_VERSION=${{ matrix.foundry_version }}
           tags: |
-            threehats/quicksilvervtt-lite:latest
-            threehats/quicksilvervtt-lite:${{ steps.version.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            threehats/quicksilvervtt-lite:${{ matrix.foundry_version }}
+            threehats/quicksilvervtt-lite:${{ matrix.foundry_version }}-${{ steps.version.outputs.version }}
+          cache-from: type=gha,scope=foundry-${{ matrix.foundry_version }}
+          cache-to: type=gha,mode=max,scope=foundry-${{ matrix.foundry_version }}

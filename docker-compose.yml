@@ -7,8 +7,11 @@
 
 services:
   foundry:
-    build: .
-    image: threehats/quicksilvervtt-lite:latest
+    build:
+      context: .
+      args:
+        FOUNDRY_VERSION: ${FOUNDRY_VERSION:-13.351}
+    image: threehats/quicksilvervtt-lite:${FOUNDRY_VERSION:-13.351}
     # Stable hostname ensures the EULA-signed license.json stays valid across
     # container restarts. Without this, each new container gets a random hostname
     # and Foundry requires re-signing the license on every fresh container.

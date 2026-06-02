@@ -15,13 +15,14 @@
 
 services:
   foundry:
-    image: threehats/quicksilvervtt-lite:latest
+    image: threehats/quicksilvervtt-lite:${FOUNDRY_VERSION:-13.351}
+    # Stable hostname keeps the signed license valid across container restarts
+    hostname: quicksilvervtt-lite
     environment:
       - FOUNDRY_USERNAME
       - FOUNDRY_PASSWORD
       - FOUNDRY_ADMIN_KEY
       - FOUNDRY_WORLD=${FOUNDRY_WORLD:-my-world}
-      - FOUNDRY_VERSION=${FOUNDRY_VERSION:-13.351}
     volumes:
       - foundry-data:/data
       - ./foundry-config.json:/foundry-config.json:ro
