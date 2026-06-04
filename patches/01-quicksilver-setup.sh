@@ -4,15 +4,21 @@
 # after a (re)install completes. setup.js is fully idempotent, so it is safe to
 # run on every invocation: each step skips work that is already done.
 
+# Patches are sourced by felddy's entrypoint with cwd = the felddy home directory
+# (/home/foundry on v12-era bases, /home/node on v13+), so felddy's helpers and the
+# Foundry install are addressed relative to $PWD instead of a hardcoded home.
+
 # Fetch the license key from felddy's authenticated session (cookiejar is written
 # before patches run) so the EULA can be signed without FOUNDRY_LICENSE_KEY in .env.
-if [ -z "${FOUNDRY_LICENSE_KEY:-}" ] && [ -f /tmp/cookiejar.json ]; then
-  fetched_key=$(node /home/node/get_license.js --log-level=warn /tmp/cookiejar.json 2>/dev/null) || true
+if [ -z "${FOUNDRY_LICENSE_KEY:-}" ] && [ -f /tmp/cookiejar.json ] && [ -f ./get_license.js ]; then
+  fetched_key=$(node ./get_license.js --log-level=warn /tmp/cookiejar.json 2>/dev/null) || true
   if echo "$fetched_key" | grep -qE '^[A-Z0-9]{24}$'; then
     export FOUNDRY_LICENSE_KEY="$fetched_key"
     echo "[quicksilver] Fetched license key from authenticated session"
   fi
 fi
+
+export FOUNDRY_APP_DIR="${FOUNDRY_APP_DIR:-$PWD/resources/app}"
 
 if ! node /quicksilver/setup/dist/setup.js; then
   echo "[quicksilver] Setup failed — aborting Foundry startup"

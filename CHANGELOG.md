@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+- **v11/v12 images failed to start** (`exec: "./entrypoint.sh": no such file or directory`): the Dockerfile hardcoded `WORKDIR /home/node` and `USER node`, but older felddy bases (Foundry 11/12) use `/home/foundry` and run as root, so the relative entrypoint never resolved. The runtime stage no longer overrides `USER`/`WORKDIR` (the base's own values are inherited; the `chmod` that forced the root/node dance is replaced by `COPY --chmod`), and the setup patch now resolves felddy's `get_license.js` and the Foundry app dir relative to `$PWD` (the felddy home) instead of a hardcoded `/home/node`, exporting `FOUNDRY_APP_DIR` for the setup script. **Affected published images (`:11`, `:12`) need a republish.**
+
+## [0.2.0] - 2026-06-03
+
+### Added
+- **User provisioning** via a `users` array in `foundry-config.json` — each entry (`name`, optional `role` defaulting to GM, optional `password`) is written to the world's `users` LevelDB before first launch, so a pre-created GM can be logged in headlessly. Passwords are hashed by calling the installed Foundry's own `auth.createPassword` (version-proof — no hardcoded KDF params), with a `pbkdf2-sha512` fallback if that module can't be loaded. Users without a configured password get the hash of an empty string, so they're joinable with an empty password (Foundry has no separate passwordless join path, and its auto-created default GM stores a literal-empty password it can't authenticate). Like settings, users are only written when the world is first created.
+
+### Changed
+- Runtime image no longer carries the setup script's devDependencies (TypeScript, `@types`) — they're pruned after compilation in the builder stage, so only `classic-level` and `unzipper` ship.
+
 ## [0.1.0] - 2026-06-02
 
 ### Added

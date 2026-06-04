@@ -14,6 +14,13 @@
       "manifest": "https://github.com/example/some-module/releases/latest/download/module.json"
     }
   ],
+  "users": [
+    {
+      "name": "Gamemaster",
+      "role": 4,
+      "password": "changeme"
+    }
+  ],
   "settings": {
     "core.moduleConfiguration": {
       "some-module": true

@@ -57,6 +57,9 @@ Without a config file, the image creates a world named after `FOUNDRY_WORLD` usi
   "modules": [
     { "manifest": "https://example.com/some-module/module.json" }
   ],
+  "users": [
+    { "name": "Gamemaster", "role": 4, "password": "changeme" }
+  ],
   "settings": {
     "core.moduleConfiguration": { "some-module": true },
     "some-module.someKey": "some-value"
@@ -65,6 +68,10 @@ Without a config file, the image creates a world named after `FOUNDRY_WORLD` usi
 ```
 
 Uncomment the volume mount in `docker-compose.yml` to use it.
+
+**`users`** (optional): pre-creates world users before first launch — useful for headless/automated logins. Each entry takes `name`, `role` (1=player, 2=trusted, 3=assistant GM, 4=GM; default 4), and an optional `password`. Passwords are hashed using the installed Foundry's own scheme. Omit `password` to make the user joinable with an **empty** password.
+
+> For headless/automated logins, always define the GM here. Foundry's auto-created default Gamemaster (when no `users` entry is given) stores a literal-empty password that Foundry cannot authenticate at all — so it can't be logged into programmatically.
 
 ### Environment Variables
 

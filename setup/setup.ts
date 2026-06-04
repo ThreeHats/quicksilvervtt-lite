@@ -5,7 +5,7 @@ import { pipeline } from 'stream/promises';
 import { mkdir, cp, readdir, stat, readFile, writeFile, rm } from 'fs/promises';
 import { join } from 'path';
 import { hostname as osHostname } from 'os';
-import { randomBytes } from 'crypto';
+import { randomBytes, pbkdf2Sync } from 'crypto';
 
 interface WorldConfig {
   id: string;
@@ -18,11 +18,18 @@ interface PackageConfig {
   manifest: string;
 }
 
+interface UserConfig {
+  name: string;
+  password?: string;
+  role?: number; // 1=player, 2=trusted, 3=assistant GM, 4=GM (default)
+}
+
 interface Config {
   world: WorldConfig;
   system?: PackageConfig;
   modules?: PackageConfig[];
   settings?: Record<string, unknown>;
+  users?: UserConfig[];
 }
 
 interface ManifestJson {
@@ -150,11 +157,16 @@ async function main() {
 
   await installDevModules();
 
-  // Settings are written only when the world is first created — re-running on an
-  // existing world would duplicate entries and clobber in-game changes.
+  // Users and settings are written only when the world is first created —
+  // re-running on an existing world would duplicate entries and clobber changes.
   const created = await createWorld(config.world, systemVersion, version);
-  if (created && config.settings && Object.keys(config.settings).length > 0) {
-    await writeSettings(config.world.id, config.settings);
+  if (created) {
+    if (config.users && config.users.length > 0) {
+      await writeUsers(config.world.id, config.users);
+    }
+    if (config.settings && Object.keys(config.settings).length > 0) {
+      await writeSettings(config.world.id, config.settings);
+    }
   }
 
   console.log('[quicksilver] Setup complete');
@@ -275,6 +287,65 @@ async function writeSettings(worldId: string, settings: Record<string, unknown>)
   await db.close();
 
   console.log(`[quicksilver] Wrote ${Object.keys(settings).length} settings for world '${worldId}'`);
+}
+
+// Force a real runtime dynamic import: this script is compiled to CommonJS, where
+// tsc would otherwise downlevel import() to require() (which can't load ESM).
+const esmImport = new Function('p', 'return import(p)') as (p: string) => Promise<{
+  createPassword(password: string): { hash: string; salt: string };
+}>;
+
+// Hash via the installed Foundry's own auth.createPassword so we match whatever
+// KDF that build uses (auth.mjs only needs node:crypto, so it imports in isolation).
+// Falls back to pbkdf2 below only if the module can't be loaded.
+async function makePassword(password: string): Promise<{ hash: string; salt: string }> {
+  try {
+    const auth = await esmImport(join(FOUNDRY_APP_DIR, 'dist', 'core', 'auth.mjs'));
+    return auth.createPassword(password);
+  } catch (err) {
+    console.warn(`[quicksilver] Could not use Foundry's own password hashing, falling back: ${err}`);
+    const salt = generateFoundryId() + generateFoundryId() + generateFoundryId() + generateFoundryId();
+    return { hash: pbkdf2Sync(password, salt, 1000, 64, 'sha512').toString('hex'), salt };
+  }
+}
+
+async function writeUsers(worldId: string, users: UserConfig[]) {
+  const dbPath = join(DATA_DIR, 'Data', 'worlds', worldId, 'data', 'users');
+  await mkdir(dbPath, { recursive: true });
+
+  const db = new ClassicLevel(dbPath, { valueEncoding: 'utf8' });
+  const now = Date.now();
+  const batch = db.batch();
+  for (const user of users) {
+    const id = generateFoundryId();
+    const doc: Record<string, unknown> = {
+      name: user.name,
+      role: user.role ?? 4,
+      _id: id,
+      avatar: null,
+      character: null,
+      color: `#${randomBytes(3).toString('hex')}`,
+      pronouns: '',
+      hotbar: {},
+      permissions: {},
+      flags: {},
+      _stats: {
+        compendiumSource: null, duplicateSource: null, exportSource: null,
+        coreVersion: null, systemId: null, systemVersion: null,
+        createdTime: now, modifiedTime: now, lastModifiedBy: null,
+      },
+    };
+    // Always store a hash (empty-string password when none configured) so the user
+    // is loginable headlessly — Foundry has no passwordless join path.
+    const { hash, salt } = await makePassword(user.password ?? '');
+    doc.password = hash;
+    doc.passwordSalt = salt;
+    batch.put(`!users!${id}`, JSON.stringify(doc));
+  }
+  await batch.write();
+  await db.close();
+
+  console.log(`[quicksilver] Wrote ${users.length} user(s) for world '${worldId}'`);
 }
 
 // Foundry uses 16-char base62 IDs (matching foundry.utils.randomID())

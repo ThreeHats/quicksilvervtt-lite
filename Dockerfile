@@ -27,35 +27,30 @@
 ARG FOUNDRY_VERSION=13
 
 # ── Build stage ───────────────────────────────────────────────────────────────
-# Install the setup script's dependencies and compile its TypeScript. classic-level
-# ships N-API prebuilds, so its binary is ABI-stable across Node versions — the
-# builder's Node version does not need to match the runtime's, and no native
-# toolchain is required.
+# classic-level ships N-API prebuilds, so the builder's Node version need not match
+# the runtime's. Prune devDeps after compiling so the runtime stage copies only the
+# runtime deps (classic-level, unzipper), not TypeScript and the @types packages.
 FROM node:22-bookworm AS builder
 
 WORKDIR /quicksilver/setup
 COPY setup/package.json setup/package-lock.json* ./
 RUN npm ci
 COPY setup/setup.ts setup/tsconfig.json ./
-RUN npx tsc
+RUN npx tsc && npm prune --omit=dev
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────
-# felddy pinned to the target Foundry version: its baked version matches the
-# version it downloads, so there is no version-mismatch warning, and its Node
-# version is the one that Foundry version expects.
+# No USER/WORKDIR overrides: felddy bases differ (v12: /home/foundry + root,
+# v13+: /home/node + node) and their relative ./entrypoint.sh depends on the
+# inherited values, so both are left untouched.
 FROM felddy/foundryvtt:${FOUNDRY_VERSION}
-
-USER root
 
 # Compiled setup script + its node_modules (classic-level N-API prebuild, unzipper)
 COPY --from=builder /quicksilver/setup/node_modules /quicksilver/setup/node_modules
 COPY --from=builder /quicksilver/setup/dist /quicksilver/setup/dist
 
-# Patch script sourced by felddy's entrypoint after Foundry is installed
-COPY patches/ /quicksilver/patches/
-RUN chmod +x /quicksilver/patches/*.sh
+# Patch scripts, sourced (not executed) by felddy's entrypoint after Foundry is installed
+COPY --chmod=755 patches/ /quicksilver/patches/
 
-# Tell felddy's entrypoint to source our patches after Foundry is installed
 ENV CONTAINER_PATCHES=/quicksilver/patches
 ENV QUICKSILVER_CONFIG=/foundry-config.json
 ENV FOUNDRY_DATA=/data
@@ -63,7 +58,3 @@ ENV FOUNDRY_DATA=/data
 # Foundry treats any non-null value as "decided" and only true (strict) as on,
 # so this works across felddy versions regardless of how they coerce the value.
 ENV FOUNDRY_TELEMETRY=false
-
-# Restore the base image's working directory so its ./entrypoint.sh resolves correctly
-WORKDIR /home/node
-USER node
