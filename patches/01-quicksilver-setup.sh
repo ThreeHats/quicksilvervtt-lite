@@ -10,12 +10,18 @@
 
 # Fetch the license key from felddy's authenticated session (cookiejar is written
 # before patches run) so the EULA can be signed without FOUNDRY_LICENSE_KEY in .env.
-if [ -z "${FOUNDRY_LICENSE_KEY:-}" ] && [ -f /tmp/cookiejar.json ] && [ -f ./get_license.js ]; then
-  fetched_key=$(node ./get_license.js --log-level=warn /tmp/cookiejar.json 2>/dev/null) || true
-  if echo "$fetched_key" | grep -qE '^[A-Z0-9]{24}$'; then
-    export FOUNDRY_LICENSE_KEY="$fetched_key"
-    echo "[quicksilver] Fetched license key from authenticated session"
-  fi
+# The cookiejar moved between felddy generations: ./cookiejar.json (v12-era,
+# cwd-relative) → /tmp/cookiejar.json (v13+).
+if [ -z "${FOUNDRY_LICENSE_KEY:-}" ] && [ -f ./get_license.js ]; then
+  for qs_cookiejar in /tmp/cookiejar.json ./cookiejar.json; do
+    [ -f "$qs_cookiejar" ] || continue
+    fetched_key=$(node ./get_license.js --log-level=warn "$qs_cookiejar" 2>/dev/null) || true
+    if echo "$fetched_key" | grep -qE '^[A-Z0-9]{24}$'; then
+      export FOUNDRY_LICENSE_KEY="$fetched_key"
+      echo "[quicksilver] Fetched license key from authenticated session"
+      break
+    fi
+  done
 fi
 
 export FOUNDRY_APP_DIR="${FOUNDRY_APP_DIR:-$PWD/resources/app}"

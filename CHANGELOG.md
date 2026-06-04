@@ -4,6 +4,7 @@
 
 ### Fixed
 - **v11/v12 images failed to start** (`exec: "./entrypoint.sh": no such file or directory`): the Dockerfile hardcoded `WORKDIR /home/node` and `USER node`, but older felddy bases (Foundry 11/12) use `/home/foundry` and run as root, so the relative entrypoint never resolved. The runtime stage no longer overrides `USER`/`WORKDIR` (the base's own values are inherited; the `chmod` that forced the root/node dance is replaced by `COPY --chmod`), and the setup patch now resolves felddy's `get_license.js` and the Foundry app dir relative to `$PWD` (the felddy home) instead of a hardcoded `/home/node`, exporting `FOUNDRY_APP_DIR` for the setup script. **Affected published images (`:11`, `:12`) need a republish.**
+- **v11/v12 EULA never auto-signed** (world stuck on the license screen): the license-key fetch looked only at `/tmp/cookiejar.json`, but v12-era felddy keeps its cookiejar at a cwd-relative `./cookiejar.json`. The setup patch now tries both locations.
 
 ## [0.2.0] - 2026-06-03
 
