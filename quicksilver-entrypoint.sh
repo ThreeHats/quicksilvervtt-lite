@@ -1,0 +1,58 @@
+#!/bin/sh
+# Quicksilver VTT Lite — entrypoint wrapper for Docker-secrets support.
+#
+# Implements the standard *_FILE convention: for each credential variable, a
+# companion FOUNDRY_*_FILE variable may point at a file (typically a Docker
+# secret under /run/secrets) whose contents become the variable's value. The
+# felddy base image only supports a single JSON secret at
+# /run/secrets/config.json; this wrapper adds the per-variable file convention
+# on top, then hands off to felddy's own entrypoint untouched.
+#
+# Runs before felddy's entrypoint so the resolved values are visible to the
+# credential-driven download/login steps as well as to the quicksilver setup
+# patch. cwd is the felddy home directory (differs between felddy generations),
+# so the hand-off uses the same relative ./entrypoint.sh path felddy declares.
+#
+# POSIX sh, not bash: the v11/v12-era felddy bases are Alpine and ship no bash.
+
+set -eu
+
+# file_env VAR — if VAR_FILE is set, load VAR from that file.
+# Mirrors the convention used by the official Docker library images:
+# setting both VAR and VAR_FILE is an error, and trailing newlines are
+# stripped (secrets created from `echo` or text editors end with one).
+file_env() {
+  var="$1"
+  file_var="${var}_FILE"
+  eval "file=\${${file_var}:-}"
+
+  [ -n "${file}" ] || return 0
+
+  eval "current=\${${var}:-}"
+  if [ -n "${current}" ]; then
+    echo "[quicksilver] Error: both ${var} and ${file_var} are set (but are exclusive)" >&2
+    exit 1
+  fi
+  if [ ! -r "${file}" ]; then
+    echo "[quicksilver] Error: ${file_var} points to '${file}', which is not a readable file" >&2
+    exit 1
+  fi
+
+  value=$(cat "${file}")
+  export "${var}=${value}"
+  unset "${file_var}"
+  echo "[quicksilver] Loaded ${var} from ${file}"
+}
+
+# Every credential/secret variable felddy's entrypoint consumes.
+for var_name in \
+  FOUNDRY_USERNAME \
+  FOUNDRY_PASSWORD \
+  FOUNDRY_ADMIN_KEY \
+  FOUNDRY_LICENSE_KEY \
+  FOUNDRY_PASSWORD_SALT \
+  FOUNDRY_SERVICE_KEY; do
+  file_env "${var_name}"
+done
+
+exec ./entrypoint.sh "$@"

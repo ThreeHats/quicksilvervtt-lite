@@ -13,6 +13,11 @@
 #   FOUNDRY_WORLD                        — world ID to auto-launch on startup
 #   FOUNDRY_TELEMETRY                    — set to "true" to enable telemetry (default: false)
 #
+# Docker-secrets convention: every credential var above (plus FOUNDRY_LICENSE_KEY,
+# FOUNDRY_PASSWORD_SALT, FOUNDRY_SERVICE_KEY) also accepts a *_FILE variant
+# (e.g. FOUNDRY_PASSWORD_FILE=/run/secrets/foundry_password) whose file contents
+# are used as the value. Handled by quicksilver-entrypoint.sh before felddy runs.
+#
 # Quicksilver-specific env vars:
 #   QUICKSILVER_CONFIG  — path to foundry-config.json inside the container (default: /foundry-config.json)
 #   FOUNDRY_DATA        — Foundry data directory (default: /data, matches felddy)
@@ -50,6 +55,15 @@ COPY --from=builder /quicksilver/setup/dist /quicksilver/setup/dist
 
 # Patch scripts, sourced (not executed) by felddy's entrypoint after Foundry is installed
 COPY --chmod=755 patches/ /quicksilver/patches/
+
+# Entrypoint wrapper: resolves FOUNDRY_*_FILE Docker secrets into their plain
+# env vars, then execs felddy's own relative ./entrypoint.sh (cwd-correct on
+# every felddy generation). Declaring ENTRYPOINT resets the inherited CMD, so
+# felddy's CMD is restated verbatim below — verified identical across the
+# felddy 11/12/13/14 bases.
+COPY --chmod=755 quicksilver-entrypoint.sh /quicksilver/entrypoint.sh
+ENTRYPOINT ["/quicksilver/entrypoint.sh"]
+CMD ["resources/app/main.mjs", "--port=30000", "--headless", "--noupdate", "--dataPath=/data"]
 
 ENV CONTAINER_PATCHES=/quicksilver/patches
 ENV QUICKSILVER_CONFIG=/foundry-config.json

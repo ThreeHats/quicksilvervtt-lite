@@ -88,6 +88,29 @@ Uncomment the volume mount in `docker-compose.yml` to use it.
 
 All other `FOUNDRY_*` variables are passed through to felddy/foundryvtt.
 
+#### Docker secrets (`*_FILE` variants)
+
+Each credential variable also accepts a `*_FILE` companion pointing at a file whose contents become the value — the standard Docker secrets convention, so orchestrators never have to put foundryvtt.com credentials in plain container env:
+
+```yaml
+services:
+  foundry:
+    environment:
+      - FOUNDRY_USERNAME_FILE=/run/secrets/foundry_username
+      - FOUNDRY_PASSWORD_FILE=/run/secrets/foundry_password
+    secrets:
+      - foundry_username
+      - foundry_password
+
+secrets:
+  foundry_username:
+    file: ./secrets/foundry_username.txt
+  foundry_password:
+    file: ./secrets/foundry_password.txt
+```
+
+Supported: `FOUNDRY_USERNAME_FILE`, `FOUNDRY_PASSWORD_FILE`, `FOUNDRY_ADMIN_KEY_FILE`, `FOUNDRY_LICENSE_KEY_FILE`, `FOUNDRY_PASSWORD_SALT_FILE`, `FOUNDRY_SERVICE_KEY_FILE`. Setting both a variable and its `_FILE` variant is an error. Trailing newlines are stripped. (felddy's own JSON secret at `/run/secrets/config.json` still works too and takes precedence, since felddy applies it after this image resolves the `*_FILE` variants.)
+
 ### Dev Module Injection
 
 Mount a built module directory into `/dev-modules/{moduleId}/`:

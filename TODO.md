@@ -16,4 +16,4 @@ Gap work required for qsl-lite to serve as the `docker` Foundry runtime in full 
 
 - [ ] **Machine-readable provisioning results** — write a result file (e.g. `/data/.quicksilver-setup-result.json` with per-step status/errors) so an orchestrator like gm-daemon can verify provisioning succeeded without parsing logs.
 
-- [ ] **Secrets hygiene** — support `FOUNDRY_USERNAME_FILE`/`FOUNDRY_PASSWORD_FILE` (Docker secrets convention) so an orchestrator doesn't have to put foundryvtt.com credentials in plain container env.
+- [x] **Secrets hygiene** — support `FOUNDRY_USERNAME_FILE`/`FOUNDRY_PASSWORD_FILE` (Docker secrets convention) so an orchestrator doesn't have to put foundryvtt.com credentials in plain container env.
