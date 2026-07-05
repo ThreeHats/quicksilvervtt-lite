@@ -3,6 +3,8 @@
 ## [Unreleased]
 
 ### Added
+- **`latest` image tag** — the publish workflow now also tags the highest Foundry major in the build matrix (currently `14`) as `threehats/quicksilvervtt-lite:latest`.
+- **Multi-arch images** — `linux/arm64` is built alongside `linux/amd64` (QEMU cross-build in CI), for Apple Silicon and ARM servers; all felddy bases (11–14) and classic-level's N-API prebuilds ship arm64.
 - **Machine-readable setup results** — every provisioning run now writes `/data/.quicksilver-setup-result.json` with per-step status (`ok`/`skipped`/`failed` + error details) for EULA signing, system/module installs, dev modules, world creation, settings, and users, plus an overall `success` flag and the detected Foundry version. Written on both success and failure so an orchestrator (e.g. gm-daemon) can verify provisioning without parsing container logs.
 - **Docker-secrets support** — every credential env var (`FOUNDRY_USERNAME`, `FOUNDRY_PASSWORD`, `FOUNDRY_ADMIN_KEY`, `FOUNDRY_LICENSE_KEY`, `FOUNDRY_PASSWORD_SALT`, `FOUNDRY_SERVICE_KEY`) now accepts a `*_FILE` variant pointing at a file (standard Docker secrets convention). Implemented in a new entrypoint wrapper that resolves the files and then execs felddy's own entrypoint; felddy's JSON secret at `/run/secrets/config.json` continues to work unchanged.
 

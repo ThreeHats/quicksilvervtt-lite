@@ -9,6 +9,11 @@ on:
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
+    env:
+      # The image that :latest points at. With per-major images "latest" is
+      # ambiguous, so it is pinned here to the highest major in the matrix —
+      # keep in sync when a new Foundry major is added below.
+      HIGHEST_MAJOR: "14"
     strategy:
       matrix:
         # Foundry MAJOR versions only — felddy keeps each major tag pointed at its
@@ -23,6 +28,10 @@ jobs:
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_TOKEN }}
+
+      # QEMU provides the emulation needed to cross-build the linux/arm64 image.
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -40,8 +49,9 @@ jobs:
           echo "full=$FULL" >> "$GITHUB_OUTPUT"
           echo "Resolved felddy:${{ matrix.major }} -> $FULL"
 
-      # Build the tag list: always :major and :full; add release-suffixed tags
-      # only when triggered by a version tag push.
+      # Build the tag list: always :major and :full; :latest for the highest
+      # major only; add release-suffixed tags only when triggered by a version
+      # tag push.
       - name: Compute image tags
         id: tags
         run: |
@@ -52,6 +62,9 @@ jobs:
             echo "tags<<EOF"
             echo "$REPO:$MAJOR"
             echo "$REPO:$FULL"
+            if [ "$MAJOR" = "$HIGHEST_MAJOR" ]; then
+              echo "$REPO:latest"
+            fi
             if [ "${{ github.ref_type }}" = "tag" ]; then
               REL=${GITHUB_REF#refs/tags/}
               echo "$REPO:$MAJOR-$REL"
@@ -65,6 +78,7 @@ jobs:
         with:
           context: .
           push: true
+          platforms: linux/amd64,linux/arm64
           build-args: |
             FOUNDRY_VERSION=${{ matrix.major }}
           tags: ${{ steps.tags.outputs.tags }}

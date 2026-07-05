@@ -2,9 +2,9 @@
 
 ## Publishing
 
-- [ ] **`latest` tag** — point `threehats/quicksilvervtt-lite:latest` at the highest Foundry major (currently `14`). With per-major images `latest` is ambiguous, so the publish workflow doesn't create one yet. Add a step in `.github/workflows/publish.yml` that also tags/pushes `latest` for the highest major in the matrix.
+- [x] **`latest` tag** — point `threehats/quicksilvervtt-lite:latest` at the highest Foundry major (currently `14`). With per-major images `latest` is ambiguous, so the publish workflow doesn't create one yet. Add a step in `.github/workflows/publish.yml` that also tags/pushes `latest` for the highest major in the matrix.
 
-- [ ] **Multi-arch images** — build `linux/arm64` in addition to `linux/amd64` (for Apple Silicon / ARM servers). felddy and classic-level's N-API prebuilds both support arm64, so add `platforms: linux/amd64,linux/arm64` to the `docker/build-push-action` step. Note: slower CI (QEMU emulation or native arm runners).
+- [x] **Multi-arch images** — build `linux/arm64` in addition to `linux/amd64` (for Apple Silicon / ARM servers). felddy and classic-level's N-API prebuilds both support arm64, so add `platforms: linux/amd64,linux/arm64` to the `docker/build-push-action` step. Note: slower CI (QEMU emulation or native arm runners).
 
 ## Quicksilver integration
 

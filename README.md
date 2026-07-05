@@ -177,8 +177,11 @@ Published to Docker Hub as `threehats/quicksilvervtt-lite`. CI builds one image 
 
 | Tag | Meaning |
 |---|---|
+| `latest` | The highest published Foundry major (currently `14`, floating) |
 | `13` | Latest Foundry 13.x build (floating) |
 | `13.351` | The exact build that `13` currently resolves to |
 | `13-1.0.0` / `13.351-1.0.0` | Pinned to a specific quicksilvervtt-lite release |
+
+Images are multi-arch (`linux/amd64` and `linux/arm64`), so they run natively on Apple Silicon and ARM servers.
 
 The base is pinned per major because felddy bundles a specific Node.js version with each Foundry release (Foundry 13 → Node 22, Foundry 14 → Node 24) — pinning keeps Node matched and avoids felddy's version-mismatch warning. The full version in the tag is resolved automatically at build time from the felddy major tag, so there are no version numbers to maintain. Rebuilds happen on release tags and via manual workflow dispatch.
