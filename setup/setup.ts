@@ -5,7 +5,7 @@ import { pipeline } from 'stream/promises';
 import { mkdir, cp, readdir, stat, readFile, writeFile, rm } from 'fs/promises';
 import { join } from 'path';
 import { hostname as osHostname } from 'os';
-import { randomBytes, pbkdf2Sync } from 'crypto';
+import { randomBytes, pbkdf2Sync, createHash } from 'crypto';
 
 interface WorldConfig {
   id: string;
@@ -245,24 +245,25 @@ async function main() {
   result.steps.devModules = { status: 'pending' };
   await recordStep(result.steps.devModules, () => installDevModules(result.steps.devModules!));
 
-  // Users and settings are written only when the world is first created —
-  // re-running on an existing world would duplicate entries and clobber changes.
   const worldStep: StepStatus = { status: 'pending' };
   result.steps.world = worldStep;
   const created = await recordStep(worldStep, () => createWorld(config.world, systemVersion, version));
-  worldStep.action = created ? 'created' : 'exists';
+  worldStep.action = created ? 'created' : 'updated';
 
-  if (created) {
-    if (config.users && config.users.length > 0) {
-      const step: StepStatus = { status: 'pending' };
-      result.steps.users = step;
-      await recordStep(step, () => writeUsers(config.world.id, config.users!, step));
-    }
-    if (config.settings && Object.keys(config.settings).length > 0) {
-      const step: StepStatus = { status: 'pending' };
-      result.steps.settings = step;
-      await recordStep(step, () => writeSettings(config.world.id, config.settings!, step));
-    }
+  // Users and settings are upserted on every run — on a fresh world this
+  // seeds them, on an existing world it applies config changes (new entries
+  // added, changed values updated, everything else left untouched), so
+  // re-provisioning an already-created world converges on the config instead
+  // of being skipped.
+  if (config.users && config.users.length > 0) {
+    const step: StepStatus = { status: 'pending' };
+    result.steps.users = step;
+    await recordStep(step, () => upsertUsers(config.world.id, config.users!, step));
+  }
+  if (config.settings && Object.keys(config.settings).length > 0) {
+    const step: StepStatus = { status: 'pending' };
+    result.steps.settings = step;
+    await recordStep(step, () => upsertSettings(config.world.id, config.settings!, step));
   }
 
   // Overall success means every recorded step succeeded — non-fatal step
@@ -359,7 +360,7 @@ async function createWorld(world: WorldConfig, systemVersion: string, version: F
   const worldJsonPath = join(worldDir, 'world.json');
 
   if (await pathExists(worldJsonPath)) {
-    console.log(`[quicksilver] World '${world.id}' already exists, skipping`);
+    console.log(`[quicksilver] World '${world.id}' already exists, skipping creation (config changes still apply)`);
     return false;
   }
 
@@ -381,13 +382,8 @@ async function createWorld(world: WorldConfig, systemVersion: string, version: F
   return true;
 }
 
-async function writeSettings(worldId: string, settings: Record<string, unknown>, step: StepStatus) {
-  const dbPath = join(DATA_DIR, 'Data', 'worlds', worldId, 'data', 'settings');
-  await mkdir(dbPath, { recursive: true });
-
-  const db = new ClassicLevel(dbPath, { valueEncoding: 'utf8' });
-  const now = Date.now();
-  const stats = {
+function newDocStats(now: number) {
+  return {
     compendiumSource: null,
     duplicateSource: null,
     exportSource: null,
@@ -398,19 +394,72 @@ async function writeSettings(worldId: string, settings: Record<string, unknown>,
     modifiedTime: now,
     lastModifiedBy: null,
   };
+}
 
+// Upsert world settings: existing docs (matched by setting key) are updated
+// in place, new keys are inserted, and keys not present in the config are
+// left untouched. Values that already match are not rewritten, so re-runs
+// are no-ops. core.moduleConfiguration is special-cased: the configured map
+// is merged over the existing one (config wins per module), so modules
+// enabled in-app aren't disabled by re-provisioning.
+async function upsertSettings(worldId: string, settings: Record<string, unknown>, step: StepStatus) {
+  const dbPath = join(DATA_DIR, 'Data', 'worlds', worldId, 'data', 'settings');
+  await mkdir(dbPath, { recursive: true });
+
+  const db = new ClassicLevel(dbPath, { valueEncoding: 'utf8' });
+  const now = Date.now();
+
+  // Index existing settings docs by their setting key.
+  interface SettingsDoc { key: string; value: string; _stats?: Record<string, unknown>; [k: string]: unknown }
+  const existing = new Map<string, { dbKey: string; doc: SettingsDoc }>();
+  for await (const [dbKey, raw] of db.iterator({ gt: '!settings!', lt: '!settings!\uffff' })) {
+    try {
+      const doc = JSON.parse(raw) as SettingsDoc;
+      if (typeof doc?.key === 'string') existing.set(doc.key, { dbKey, doc });
+    } catch { /* skip malformed entries */ }
+  }
+
+  let created = 0, updated = 0, unchanged = 0;
   const batch = db.batch();
   for (const [key, value] of Object.entries(settings)) {
-    const id = generateFoundryId();
-    const storedValue = JSON.stringify(value);
-    const doc = { key, user: null, value: storedValue, _id: id, _stats: stats };
-    batch.put(`!settings!${id}`, JSON.stringify(doc));
+    const prior = existing.get(key);
+    let nextValue = value;
+    if (key === 'core.moduleConfiguration' && prior) {
+      try {
+        const current: unknown = JSON.parse(prior.doc.value);
+        if (
+          current && typeof current === 'object' && !Array.isArray(current) &&
+          value && typeof value === 'object' && !Array.isArray(value)
+        ) {
+          nextValue = { ...(current as Record<string, unknown>), ...(value as Record<string, unknown>) };
+        }
+      } catch { /* existing value unreadable — overwrite with config */ }
+    }
+    const storedValue = JSON.stringify(nextValue);
+
+    if (prior) {
+      if (prior.doc.value === storedValue) {
+        unchanged++;
+        continue;
+      }
+      prior.doc.value = storedValue;
+      if (prior.doc._stats && typeof prior.doc._stats === 'object') prior.doc._stats.modifiedTime = now;
+      batch.put(prior.dbKey, JSON.stringify(prior.doc));
+      updated++;
+    } else {
+      const id = generateFoundryId();
+      const doc = { key, user: null, value: storedValue, _id: id, _stats: newDocStats(now) };
+      batch.put(`!settings!${id}`, JSON.stringify(doc));
+      created++;
+    }
   }
   await batch.write();
   await db.close();
 
-  step.written = Object.keys(settings).length;
-  console.log(`[quicksilver] Wrote ${Object.keys(settings).length} settings for world '${worldId}'`);
+  step.created = created;
+  step.updated = updated;
+  step.unchanged = unchanged;
+  console.log(`[quicksilver] Settings for world '${worldId}': ${created} created, ${updated} updated, ${unchanged} unchanged`);
 }
 
 // Force a real runtime dynamic import: this script is compiled to CommonJS, where
@@ -433,44 +482,121 @@ async function makePassword(password: string): Promise<{ hash: string; salt: str
   }
 }
 
-async function writeUsers(worldId: string, users: UserConfig[], step: StepStatus) {
+// Provisioning state kept alongside the data dir. Password hashes in the
+// users DB are salted, so a configured password can't be compared against
+// them directly — instead the fingerprint of the last *applied* config
+// password is recorded per user. On re-runs, an unchanged config password is
+// left alone (no DB churn, and an admin's in-app password change survives),
+// while a changed config password is re-applied. The fingerprint is a
+// change-detection aid, not an auth credential.
+interface ProvisionState {
+  version: number;
+  worlds: Record<string, { userPasswords: Record<string, string> }>;
+}
+
+const STATE_FILENAME = '.quicksilver-provision-state.json';
+
+function passwordFingerprint(name: string, password: string): string {
+  return createHash('sha256').update(`${name}\0${password}`).digest('hex');
+}
+
+async function loadProvisionState(): Promise<ProvisionState> {
+  try {
+    const state = JSON.parse(await readFile(join(DATA_DIR, STATE_FILENAME), 'utf8')) as ProvisionState;
+    if (state && typeof state === 'object' && state.worlds && typeof state.worlds === 'object') return state;
+  } catch { /* absent or malformed — start fresh */ }
+  return { version: 1, worlds: {} };
+}
+
+async function saveProvisionState(state: ProvisionState) {
+  await writeFile(join(DATA_DIR, STATE_FILENAME), JSON.stringify(state, null, 2));
+}
+
+// Upsert world users, matched by name: missing users are created, existing
+// ones have their role and password converged on the config, and users not
+// in the config (including any created in-app) are left untouched.
+async function upsertUsers(worldId: string, users: UserConfig[], step: StepStatus) {
   const dbPath = join(DATA_DIR, 'Data', 'worlds', worldId, 'data', 'users');
   await mkdir(dbPath, { recursive: true });
 
+  const state = await loadProvisionState();
+  const worldState = (state.worlds[worldId] ??= { userPasswords: {} });
+
   const db = new ClassicLevel(dbPath, { valueEncoding: 'utf8' });
   const now = Date.now();
+
+  // Index existing user docs by name.
+  interface UserDoc { name: string; role?: number; password?: string; passwordSalt?: string; _stats?: Record<string, unknown>; [k: string]: unknown }
+  const existing = new Map<string, { dbKey: string; doc: UserDoc }>();
+  for await (const [dbKey, raw] of db.iterator({ gt: '!users!', lt: '!users!\uffff' })) {
+    try {
+      const doc = JSON.parse(raw) as UserDoc;
+      if (typeof doc?.name === 'string') existing.set(doc.name, { dbKey, doc });
+    } catch { /* skip malformed entries */ }
+  }
+
+  let created = 0, updated = 0, unchanged = 0;
   const batch = db.batch();
   for (const user of users) {
-    const id = generateFoundryId();
-    const doc: Record<string, unknown> = {
-      name: user.name,
-      role: user.role ?? 4,
-      _id: id,
-      avatar: null,
-      character: null,
-      color: `#${randomBytes(3).toString('hex')}`,
-      pronouns: '',
-      hotbar: {},
-      permissions: {},
-      flags: {},
-      _stats: {
-        compendiumSource: null, duplicateSource: null, exportSource: null,
-        coreVersion: null, systemId: null, systemVersion: null,
-        createdTime: now, modifiedTime: now, lastModifiedBy: null,
-      },
-    };
-    // Always store a hash (empty-string password when none configured) so the user
-    // is loginable headlessly — Foundry has no passwordless join path.
-    const { hash, salt } = await makePassword(user.password ?? '');
-    doc.password = hash;
-    doc.passwordSalt = salt;
-    batch.put(`!users!${id}`, JSON.stringify(doc));
+    // Empty-string password when none configured — Foundry has no
+    // passwordless join path, so a hash must always be stored.
+    const password = user.password ?? '';
+    const fingerprint = passwordFingerprint(user.name, password);
+    const role = user.role ?? 4;
+    const prior = existing.get(user.name);
+
+    if (!prior) {
+      const id = generateFoundryId();
+      const doc: Record<string, unknown> = {
+        name: user.name,
+        role,
+        _id: id,
+        avatar: null,
+        character: null,
+        color: `#${randomBytes(3).toString('hex')}`,
+        pronouns: '',
+        hotbar: {},
+        permissions: {},
+        flags: {},
+        _stats: newDocStats(now),
+      };
+      const { hash, salt } = await makePassword(password);
+      doc.password = hash;
+      doc.passwordSalt = salt;
+      batch.put(`!users!${id}`, JSON.stringify(doc));
+      worldState.userPasswords[user.name] = fingerprint;
+      created++;
+      continue;
+    }
+
+    let changed = false;
+    if (prior.doc.role !== role) {
+      prior.doc.role = role;
+      changed = true;
+    }
+    if (worldState.userPasswords[user.name] !== fingerprint) {
+      const { hash, salt } = await makePassword(password);
+      prior.doc.password = hash;
+      prior.doc.passwordSalt = salt;
+      worldState.userPasswords[user.name] = fingerprint;
+      changed = true;
+    }
+    if (changed) {
+      if (prior.doc._stats && typeof prior.doc._stats === 'object') prior.doc._stats.modifiedTime = now;
+      batch.put(prior.dbKey, JSON.stringify(prior.doc));
+      updated++;
+    } else {
+      unchanged++;
+    }
   }
   await batch.write();
   await db.close();
+  await saveProvisionState(state);
 
-  step.written = users.length;
-  console.log(`[quicksilver] Wrote ${users.length} user(s) for world '${worldId}'`);
+  step.created = created;
+  step.updated = updated;
+  step.unchanged = unchanged;
+  console.log(`[quicksilver] Users for world '${worldId}': ${created} created, ${updated} updated, ${unchanged} unchanged`);
 }
 
 // Foundry uses 16-char base62 IDs (matching foundry.utils.randomID())

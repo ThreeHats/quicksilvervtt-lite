@@ -20,9 +20,9 @@ On first startup the setup script automatically:
 3. Downloads and installs any configured modules
 4. Copies any dev modules from `/dev-modules/`
 5. Creates the configured world
-6. Writes the configured settings to the world database
+6. Writes the configured users and settings to the world database
 
-On subsequent starts setup is skipped (idempotent via a marker file in the volume).
+Setup re-runs on every start and converges the world on the config (see [Re-provisioning](#re-provisioning) below); when nothing changed it is a no-op.
 
 ## Configuration
 
@@ -121,6 +121,16 @@ volumes:
 ```
 
 Any directory under `/dev-modules/` is automatically copied into the Foundry modules directory before Foundry starts.
+
+### Re-provisioning
+
+Setup has update-not-just-create semantics: changing `foundry-config.json` and restarting the container applies the changes to an already-created world (with an orchestrator: stop Foundry, run setup, restart). Rules:
+
+- **Systems/modules** are installed if missing; already-installed packages are left at their current version.
+- **Settings** are upserted by key — new keys are added, changed values updated, and keys not in the config (including anything configured in-app) are untouched. `core.moduleConfiguration` is merged per module (config wins for modules it names), so modules enabled in-app stay enabled.
+- **Users** are upserted by name — missing users are created, and an existing user's `role` and `password` are updated when the config changes. Users not in the config are untouched, and users are never deleted. A configured password is only re-applied when it *changes in the config* (tracked via a fingerprint in `/data/.quicksilver-provision-state.json`), so a password changed in-app survives restarts unless the config supplies a new one.
+
+When nothing in the config changed, re-runs write nothing — the world database is untouched byte-for-byte.
 
 ### Setup Result File
 

@@ -3,6 +3,7 @@
 ## [Unreleased]
 
 ### Added
+- **Re-provisioning existing worlds** — settings and users are now upserted on every setup run instead of being written only at world creation, so config changes apply to an already-created world. Settings are matched by key (new keys added, changed values updated, unlisted keys untouched; `core.moduleConfiguration` merged per module so in-app-enabled modules survive). Users are matched by name (created if missing, `role`/`password` converged on the config, never deleted); a configured password is only re-applied when it changes in the config — tracked via a fingerprint in `/data/.quicksilver-provision-state.json` — so in-app password changes survive restarts. Unchanged configs are byte-for-byte no-ops.
 - **`latest` image tag** — the publish workflow now also tags the highest Foundry major in the build matrix (currently `14`) as `threehats/quicksilvervtt-lite:latest`.
 - **Multi-arch images** — `linux/arm64` is built alongside `linux/amd64` (QEMU cross-build in CI), for Apple Silicon and ARM servers; all felddy bases (11–14) and classic-level's N-API prebuilds ship arm64.
 - **Machine-readable setup results** — every provisioning run now writes `/data/.quicksilver-setup-result.json` with per-step status (`ok`/`skipped`/`failed` + error details) for EULA signing, system/module installs, dev modules, world creation, settings, and users, plus an overall `success` flag and the detected Foundry version. Written on both success and failure so an orchestrator (e.g. gm-daemon) can verify provisioning without parsing container logs.
