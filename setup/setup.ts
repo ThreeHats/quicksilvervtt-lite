@@ -45,6 +45,77 @@ interface FoundryVersion {
   major: string;  // e.g. "13"
 }
 
+// Per-step provisioning outcome, aggregated into the machine-readable result
+// file so an orchestrator (e.g. gm-daemon) can verify provisioning without
+// parsing logs. 'pending' only exists in memory: recordStep() resolves it to
+// 'ok' or 'failed' before the file is written.
+interface StepStatus {
+  status: 'pending' | 'ok' | 'skipped' | 'failed';
+  [key: string]: unknown;
+}
+
+interface SetupResult {
+  version: number;
+  startedAt: string;
+  finishedAt: string | null;
+  foundryVersion: string | null;
+  configSource: 'file' | 'defaults' | null;
+  worldId: string | null;
+  success: boolean;
+  error: string | null;
+  steps: {
+    eula: StepStatus | null;
+    system: StepStatus | null;
+    modules: StepStatus[];
+    devModules: StepStatus | null;
+    world: StepStatus | null;
+    settings: StepStatus | null;
+    users: StepStatus | null;
+  };
+}
+
+const result: SetupResult = {
+  version: 1,
+  startedAt: new Date().toISOString(),
+  finishedAt: null,
+  foundryVersion: null,
+  configSource: null,
+  worldId: null,
+  success: false,
+  error: null,
+  steps: { eula: null, system: null, modules: [], devModules: null, world: null, settings: null, users: null },
+};
+
+const RESULT_FILENAME = '.quicksilver-setup-result.json';
+
+async function writeResultFile() {
+  result.finishedAt = new Date().toISOString();
+  const path = join(DATA_DIR, RESULT_FILENAME);
+  try {
+    await mkdir(DATA_DIR, { recursive: true });
+    await writeFile(path, JSON.stringify(result, null, 2));
+    console.log(`[quicksilver] Wrote setup result to ${path}`);
+  } catch (err) {
+    console.warn(`[quicksilver] Could not write setup result file: ${err}`);
+  }
+}
+
+// Run one provisioning step, folding its outcome into `step`. A step function
+// may refine its own status/fields (e.g. 'skipped'); recordStep only resolves
+// a still-'pending' status to 'ok', and turns thrown errors into 'failed'
+// before rethrowing so fatal errors still abort setup.
+async function recordStep<T>(step: StepStatus, fn: () => Promise<T>): Promise<T> {
+  try {
+    const out = await fn();
+    if (step.status === 'pending') step.status = 'ok';
+    return out;
+  } catch (err) {
+    step.status = 'failed';
+    step.error = err instanceof Error ? err.message : String(err);
+    throw err;
+  }
+}
+
 // Default dnd5e system manifest per Foundry major version.
 // Override by providing a config file with a system.manifest field.
 const DEFAULT_SYSTEM_MANIFESTS: Record<string, string> = {
@@ -69,10 +140,12 @@ async function detectFoundryVersion(): Promise<FoundryVersion> {
   return { full: `${release.generation}.${release.build}`, major: String(release.generation) };
 }
 
-async function signLicense() {
+async function signLicense(step: StepStatus) {
   const raw = (process.env.FOUNDRY_LICENSE_KEY ?? '').replace(/-/g, '').trim().toUpperCase();
   if (!raw || !/^[A-Z0-9]{24}$/.test(raw)) {
     console.log('[quicksilver] FOUNDRY_LICENSE_KEY not set, skipping auto-sign (EULA click required on first run)');
+    step.status = 'skipped';
+    step.reason = 'no license key available';
     return;
   }
 
@@ -83,6 +156,7 @@ async function signLicense() {
     const existing = JSON.parse(await readFile(licensePath, 'utf8'));
     if (existing.signature) {
       console.log('[quicksilver] License already signed');
+      step.detail = 'already signed';
       return;
     }
   } catch { /* file absent — proceed */ }
@@ -101,11 +175,15 @@ async function signLicense() {
     data = await res.json() as typeof data;
   } catch (err) {
     console.warn('[quicksilver] License signing request failed:', err);
+    step.status = 'failed';
+    step.error = `signing request failed: ${err instanceof Error ? err.message : String(err)}`;
     return;
   }
 
   if (!data.signature) {
     console.warn('[quicksilver] License signing failed:', data.message ?? 'no signature returned');
+    step.status = 'failed';
+    step.error = data.message ?? 'no signature returned';
     return;
   }
 
@@ -122,9 +200,11 @@ async function signLicense() {
 
 async function main() {
   const version = await detectFoundryVersion();
+  result.foundryVersion = version.full;
   console.log(`[quicksilver] Setting up Foundry data at ${DATA_DIR} (Foundry v${version.full})`);
 
-  await signLicense();
+  result.steps.eula = { status: 'pending' };
+  await recordStep(result.steps.eula, () => signLicense(result.steps.eula!));
 
   // FOUNDRY_WORLD env var (set by the compose file) is used as fallback world id
   // so the default world matches what felddy will try to auto-launch.
@@ -137,42 +217,70 @@ async function main() {
     const s = await stat(CONFIG_PATH).catch(() => null);
     if (!s?.isFile()) throw new Error('not a file');
     config = JSON.parse(await readFile(CONFIG_PATH, 'utf8')) as Config;
+    result.configSource = 'file';
   } catch {
     console.log(`[quicksilver] No config file at ${CONFIG_PATH}, using defaults`);
+    result.configSource = 'defaults';
     config = {
       world: { id: defaultWorldId, title: 'My World', system: 'dnd5e' },
       system: { manifest: DEFAULT_SYSTEM_MANIFESTS[version.major] ?? DEFAULT_SYSTEM_MANIFESTS['13'] },
       settings: { 'core.nue.shownTips': true },
     };
   }
+  result.worldId = config.world.id;
 
   let systemVersion = '0';
   if (config.system?.manifest) {
-    systemVersion = await installPackage(config.system.manifest, 'system') ?? '0';
+    const step: StepStatus = { status: 'pending', manifest: config.system.manifest };
+    result.steps.system = step;
+    systemVersion = await recordStep(step, () => installPackage(config.system!.manifest, 'system', step)) ?? '0';
   }
 
   for (const mod of config.modules ?? []) {
-    await installPackage(mod.manifest, 'module');
+    const step: StepStatus = { status: 'pending', manifest: mod.manifest };
+    result.steps.modules.push(step);
+    await recordStep(step, () => installPackage(mod.manifest, 'module', step));
   }
 
-  await installDevModules();
+  result.steps.devModules = { status: 'pending' };
+  await recordStep(result.steps.devModules, () => installDevModules(result.steps.devModules!));
 
   // Users and settings are written only when the world is first created —
   // re-running on an existing world would duplicate entries and clobber changes.
-  const created = await createWorld(config.world, systemVersion, version);
+  const worldStep: StepStatus = { status: 'pending' };
+  result.steps.world = worldStep;
+  const created = await recordStep(worldStep, () => createWorld(config.world, systemVersion, version));
+  worldStep.action = created ? 'created' : 'exists';
+
   if (created) {
     if (config.users && config.users.length > 0) {
-      await writeUsers(config.world.id, config.users);
+      const step: StepStatus = { status: 'pending' };
+      result.steps.users = step;
+      await recordStep(step, () => writeUsers(config.world.id, config.users!, step));
     }
     if (config.settings && Object.keys(config.settings).length > 0) {
-      await writeSettings(config.world.id, config.settings);
+      const step: StepStatus = { status: 'pending' };
+      result.steps.settings = step;
+      await recordStep(step, () => writeSettings(config.world.id, config.settings!, step));
     }
   }
+
+  // Overall success means every recorded step succeeded — non-fatal step
+  // failures (e.g. an unreachable module manifest) don't abort setup, but an
+  // orchestrator verifying provisioning must still be able to see them.
+  const flatSteps = Object.entries(result.steps).flatMap(([name, s]) =>
+    (Array.isArray(s) ? s : s ? [s] : []).map(step => ({ name, step })));
+  const failed = flatSteps.filter(({ step }) => step.status === 'failed');
+  result.success = failed.length === 0;
+  if (!result.success) {
+    result.error = `step(s) failed: ${failed.map(f => f.name).join(', ')}`;
+  }
+  await writeResultFile();
 
   console.log('[quicksilver] Setup complete');
 }
 
-async function installPackage(manifestUrl: string, type: 'system' | 'module'): Promise<string | null> {
+async function installPackage(manifestUrl: string, type: 'system' | 'module', step: StepStatus): Promise<string | null> {
   console.log(`[quicksilver] Fetching ${type} manifest: ${manifestUrl}`);
   let manifest: ManifestJson;
   try {
@@ -181,43 +289,56 @@ async function installPackage(manifestUrl: string, type: 'system' | 'module'): P
     manifest = (await res.json()) as ManifestJson;
   } catch (err) {
     console.error(`[quicksilver] Failed to fetch manifest ${manifestUrl}: ${err}`);
+    step.status = 'failed';
+    step.error = `failed to fetch manifest: ${err instanceof Error ? err.message : String(err)}`;
     return null;
   }
 
   const id = manifest.id ?? manifest.name;
   if (!id) {
     console.error(`[quicksilver] Manifest missing id/name field: ${manifestUrl}`);
+    step.status = 'failed';
+    step.error = 'manifest missing id/name field';
     return null;
   }
+  step.id = id;
+  step.version = manifest.version ?? null;
 
   const subDir = type === 'system' ? 'systems' : 'modules';
   const targetDir = join(DATA_DIR, 'Data', subDir, id);
 
   if (await pathExists(targetDir)) {
     console.log(`[quicksilver] ${type} '${id}' already present, skipping`);
+    step.detail = 'already present';
     return manifest.version ?? null;
   }
 
   const downloadUrl = manifest.download;
   if (!downloadUrl) {
     console.error(`[quicksilver] Manifest for '${id}' has no download URL`);
+    step.status = 'failed';
+    step.error = 'manifest has no download URL';
     return null;
   }
 
   console.log(`[quicksilver] Downloading ${type} '${id}' from ${downloadUrl}`);
   await downloadAndExtract(downloadUrl, targetDir);
   console.log(`[quicksilver] Installed ${type}: ${id} v${manifest.version ?? '?'}`);
+  step.detail = 'installed';
   return manifest.version ?? null;
 }
 
-async function installDevModules() {
+async function installDevModules(step: StepStatus) {
   let entries: string[];
   try {
     entries = await readdir(DEV_MODULES_DIR);
   } catch {
-    return; // /dev-modules not mounted
+    step.status = 'skipped';
+    step.reason = '/dev-modules not mounted';
+    return;
   }
 
+  const installed: string[] = [];
   for (const entry of entries) {
     const src = join(DEV_MODULES_DIR, entry);
     const s = await stat(src).catch(() => null);
@@ -227,7 +348,9 @@ async function installDevModules() {
     await mkdir(dst, { recursive: true });
     await cp(src, dst, { recursive: true, force: true });
     console.log(`[quicksilver] Installed dev module: ${entry}`);
+    installed.push(entry);
   }
+  step.installed = installed;
 }
 
 // Returns true if the world was newly created, false if it already existed.
@@ -258,7 +381,7 @@ async function createWorld(world: WorldConfig, systemVersion: string, version: F
   return true;
 }
 
-async function writeSettings(worldId: string, settings: Record<string, unknown>) {
+async function writeSettings(worldId: string, settings: Record<string, unknown>, step: StepStatus) {
   const dbPath = join(DATA_DIR, 'Data', 'worlds', worldId, 'data', 'settings');
   await mkdir(dbPath, { recursive: true });
 
@@ -286,6 +409,7 @@ async function writeSettings(worldId: string, settings: Record<string, unknown>)
   await batch.write();
   await db.close();
 
+  step.written = Object.keys(settings).length;
   console.log(`[quicksilver] Wrote ${Object.keys(settings).length} settings for world '${worldId}'`);
 }
 
@@ -309,7 +433,7 @@ async function makePassword(password: string): Promise<{ hash: string; salt: str
   }
 }
 
-async function writeUsers(worldId: string, users: UserConfig[]) {
+async function writeUsers(worldId: string, users: UserConfig[], step: StepStatus) {
   const dbPath = join(DATA_DIR, 'Data', 'worlds', worldId, 'data', 'users');
   await mkdir(dbPath, { recursive: true });
 
@@ -345,6 +469,7 @@ async function writeUsers(worldId: string, users: UserConfig[]) {
   await batch.write();
   await db.close();
 
+  step.written = users.length;
   console.log(`[quicksilver] Wrote ${users.length} user(s) for world '${worldId}'`);
 }
 
@@ -396,7 +521,10 @@ async function pathExists(p: string): Promise<boolean> {
   return stat(p).then(() => true).catch(() => false);
 }
 
-main().catch(err => {
+main().catch(async err => {
   console.error('[quicksilver] Setup failed:', err);
+  result.success = false;
+  if (!result.error) result.error = err instanceof Error ? err.message : String(err);
+  await writeResultFile();
   process.exit(1);
 });

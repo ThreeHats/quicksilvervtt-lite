@@ -14,6 +14,6 @@ Gap work required for qsl-lite to serve as the `docker` Foundry runtime in full 
 
 - [ ] **Multi-world support** — `foundry-config.json` describes a single world; support a `worlds` array so one data dir can hold several provisioned worlds.
 
-- [ ] **Machine-readable provisioning results** — write a result file (e.g. `/data/.quicksilver-setup-result.json` with per-step status/errors) so an orchestrator like gm-daemon can verify provisioning succeeded without parsing logs.
+- [x] **Machine-readable provisioning results** — write a result file (e.g. `/data/.quicksilver-setup-result.json` with per-step status/errors) so an orchestrator like gm-daemon can verify provisioning succeeded without parsing logs.
 
 - [x] **Secrets hygiene** — support `FOUNDRY_USERNAME_FILE`/`FOUNDRY_PASSWORD_FILE` (Docker secrets convention) so an orchestrator doesn't have to put foundryvtt.com credentials in plain container env.

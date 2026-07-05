@@ -122,6 +122,34 @@ volumes:
 
 Any directory under `/dev-modules/` is automatically copied into the Foundry modules directory before Foundry starts.
 
+### Setup Result File
+
+At the end of every provisioning run the setup script writes a machine-readable summary to `/data/.quicksilver-setup-result.json`, so an orchestrator can verify provisioning without parsing logs:
+
+```json
+{
+  "version": 1,
+  "startedAt": "2026-07-05T12:00:00.000Z",
+  "finishedAt": "2026-07-05T12:00:04.000Z",
+  "foundryVersion": "13.351",
+  "configSource": "file",
+  "worldId": "my-world",
+  "success": true,
+  "error": null,
+  "steps": {
+    "eula": { "status": "ok" },
+    "system": { "status": "ok", "manifest": "…", "id": "dnd5e", "version": "5.0.4" },
+    "modules": [ { "status": "ok", "manifest": "…", "id": "some-module" } ],
+    "devModules": { "status": "skipped", "reason": "/dev-modules not mounted" },
+    "world": { "status": "ok", "action": "created" },
+    "settings": { "status": "ok", "written": 2 },
+    "users": { "status": "ok", "written": 1 }
+  }
+}
+```
+
+Each step reports `ok`, `skipped`, or `failed` (with an `error` message). `success` is `true` only when no step failed. Non-fatal step failures (e.g. an unreachable module manifest) don't abort the container — Foundry still starts — but they do set `success: false`, so always check the file rather than just the container state. The file is overwritten on every start; a fatal setup error still writes the file (with `success: false`) before the container aborts.
+
 ### Resetting Setup
 
 ```bash
