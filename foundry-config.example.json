@@ -26,5 +26,21 @@
       "some-module": true
     },
     "some-module.someSettingKey": "some-value"
+  },
+  "backups": {
+    "enabled": true,
+    "hour": 4,
+    "intervalDays": 1,
+    "retention": 7,
+    "worlds": ["*"],
+    "outputDir": "/data/quicksilver-backups",
+    "includeFullData": false,
+    "compression": "gzip"
+  },
+  "bloatTracking": {
+    "enabled": true,
+    "hour": 5,
+    "intervalDays": 1,
+    "historyLength": 90
   }
 }
