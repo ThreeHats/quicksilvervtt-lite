@@ -3,6 +3,10 @@
   "version": "1.0.0",
   "private": true,
   "description": "Setup script for quicksilvervtt-lite Docker image",
+  "scripts": {
+    "build": "tsc",
+    "test": "tsc && node --test"
+  },
   "dependencies": {
     "classic-level": "^1.4.1",
     "unzipper": "^0.12.3"
