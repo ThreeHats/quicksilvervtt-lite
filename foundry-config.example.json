@@ -14,6 +14,13 @@
       "manifest": "https://github.com/example/some-module/releases/latest/download/module.json"
     }
   ],
+  "bundles": [
+    {
+      "comment": "Install every module in a bundler-server bundle. Use `id` (+ optional `server`, defaults to the public base) or a direct `manifest` URL. For private bundles add `token` or `tokenFile` (docker-secret friendly).",
+      "id": "abc123",
+      "server": "https://foundry-module-bundler.fly.dev"
+    }
+  ],
   "users": [
     {
       "name": "Gamemaster",

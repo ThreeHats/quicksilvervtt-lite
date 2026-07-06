@@ -115,6 +115,36 @@ Notes:
 - Foundry still auto-launches only one world: whichever id `FOUNDRY_WORLD` names. The others are provisioned and selectable from the Setup screen (or launched by an orchestrator).
 - [Re-provisioning](#re-provisioning) applies per world — every world in the array is converged on its (merged) config on every start.
 
+#### Module bundles
+
+A **bundle** is a named group of modules published by a foundry-module-bundler-server. Instead of listing every module's manifest under `modules`, reference the bundle and each of its members is installed exactly like an individually-listed module:
+
+```json
+{
+  "bundles": [
+    { "id": "abc123" },
+    { "id": "abc123", "server": "https://foundry-module-bundler.fly.dev" },
+    { "manifest": "https://host/bundle/abc123/manifest" },
+    { "id": "private-bundle", "tokenFile": "/run/secrets/bundle_token" }
+  ]
+}
+```
+
+Each entry names the bundle one of two ways:
+
+- **`id`** — resolved against `server` (default `https://foundry-module-bundler.fly.dev`) to `<server>/bundle/<id>/manifest`.
+- **`manifest`** — a direct bundle-manifest URL (used as-is; `id`/`server` are ignored).
+
+Optional auth for private/paid bundles:
+
+- **`token`** — sent as `Authorization: Bearer <token>` when fetching the bundle manifest.
+- **`tokenFile`** — reads the token from a file instead (docker-secret friendly; trailing whitespace stripped), mirroring `webhookUrlFile`. The token is only ever sent to the bundle server's **own origin** — never leaked to a member's github/foundryvtt.com manifest or download URL. The public bundler server doesn't currently require a token; these are for private bundles and future-proofing.
+
+Bundles are installed **after** `modules`/dev modules and before world creation, reusing the same install logic, so:
+
+- **Dedupe (first install wins).** A module already present — listed explicitly in `modules`, injected as a dev module, or a member of an earlier bundle — is skipped, so explicitly-listed modules win over bundle members and a module shared by two bundles installs once. Versions follow the same rule as `modules`: an already-present module is never re-downloaded to change its version.
+- **Per-member outcome.** Each member is installed and recorded individually (see [Setup Result File](#setup-result-file) — `steps.bundles`). A member that fails (e.g. a premium module whose download needs the operator's own Foundry auth) is recorded as failed and skipped — it does not abort the run, but it does set `success: false`. Only a bundle's members are installed; its wrapper module itself is not.
+
 ### Environment Variables
 
 | Variable | Description | Default |
@@ -195,6 +225,18 @@ At the end of every provisioning run the setup script writes a machine-readable 
     "system": { "status": "ok", "manifest": "…", "id": "dnd5e", "version": "5.0.4" },
     "modules": [ { "status": "ok", "manifest": "…", "id": "some-module" } ],
     "devModules": { "status": "skipped", "reason": "/dev-modules not mounted" },
+    "bundles": [
+      {
+        "status": "ok",
+        "id": "abc123",
+        "server": "https://foundry-module-bundler.fly.dev",
+        "manifest": "https://foundry-module-bundler.fly.dev/bundle/abc123/manifest",
+        "modules": [
+          { "status": "ok", "id": "some-module", "version": "1.2.0", "manifest": "…", "detail": "installed" },
+          { "status": "failed", "id": "premium-module", "manifest": "…", "error": "Failed to download …: HTTP 403" }
+        ]
+      }
+    ],
     "worlds": [
       {
         "id": "my-world",
@@ -213,6 +255,8 @@ At the end of every provisioning run the setup script writes a machine-readable 
 Each step reports `ok`, `skipped`, or `failed` (with an `error` message). `success` is `true` only when no step failed. Non-fatal step failures (e.g. an unreachable module manifest) don't abort the container — Foundry still starts — but they do set `success: false`, so always check the file rather than just the container state. The file is overwritten on every start; a fatal setup error still writes the file (with `success: false`) before the container aborts.
 
 Multi-world runs get one `steps.worlds[]` group per configured world (in config order), and `worldIds` lists them all. The flat `system`/`world`/`settings`/`users` keys (and singular `worldId`) are v1 compatibility mirrors of the first system/world and may be ignored by new consumers; `steps.systems[]` has one entry per configured system.
+
+`steps.bundles[]` (additive in v2, one entry per configured [bundle](#module-bundles) in config order) records the resolved `id`/`server`/`manifest`, a `status` (`failed` only when the bundle manifest itself can't be fetched or resolved), and a `modules[]` array of per-member results in the same shape as `steps.modules[]`. A failed bundle member counts toward `success` exactly like a failed top-level module, so an orchestrator sees it in `success`/`error` without the bundle as a whole being marked failed. Consumers that don't understand bundles can ignore the key; it defaults to `[]`.
 
 ## World backups and asset bloat tracking
 
