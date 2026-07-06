@@ -12,7 +12,7 @@ Gap work required for qsl-lite to serve as the `docker` Foundry runtime in full 
 
 - [x] **Re-provisioning existing worlds** — settings/users are written only when a world is first created. "Install a bundle into an existing world" needs the setup to update settings/modules on an already-created world (orchestrator stops Foundry → setup runs → restart; setup already re-runs idempotently on every container start, so the gap is update-not-just-create semantics).
 
-- [ ] **Multi-world support** — `foundry-config.json` describes a single world; support a `worlds` array so one data dir can hold several provisioned worlds.
+- [x] **Multi-world support** — `foundry-config.json` describes a single world; support a `worlds` array so one data dir can hold several provisioned worlds.
 
 - [x] **Machine-readable provisioning results** — write a result file (e.g. `/data/.quicksilver-setup-result.json` with per-step status/errors) so an orchestrator like gm-daemon can verify provisioning succeeded without parsing logs.
 

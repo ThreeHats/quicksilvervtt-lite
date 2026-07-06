@@ -24,12 +24,63 @@ interface UserConfig {
   role?: number; // 1=player, 2=trusted, 3=assistant GM, 4=GM (default)
 }
 
-interface Config {
-  world: WorldConfig;
-  system?: PackageConfig;
-  modules?: PackageConfig[];
-  settings?: Record<string, unknown>;
+// A world entry in the multi-world `worlds` array: the world fields plus
+// optional per-world users/settings. Top-level `users`/`settings` apply to
+// every world; per-world entries are merged over them (per-world wins on the
+// same user name / setting key).
+interface WorldEntryConfig extends WorldConfig {
   users?: UserConfig[];
+  settings?: Record<string, unknown>;
+}
+
+interface Config {
+  world?: WorldConfig;          // single-world shape (backward compatible)
+  worlds?: WorldEntryConfig[];  // multi-world shape — takes precedence
+  system?: PackageConfig;       // single system (backward compatible)
+  systems?: PackageConfig[];    // additional systems (multi-world with mixed systems)
+  modules?: PackageConfig[];
+  settings?: Record<string, unknown>; // single-world: the world's settings; multi-world: applied to every world
+  users?: UserConfig[];               // single-world: the world's users;    multi-world: applied to every world
+}
+
+// Normalize both config shapes into one list of fully-resolved world entries.
+// Single-world (`world` + top-level users/settings) stays byte-compatible with
+// the previous behavior; `worlds` distributes top-level users/settings to each
+// entry with per-world overrides merged on top.
+function resolveWorlds(config: Config): WorldEntryConfig[] {
+  const mergeUsers = (base?: UserConfig[], override?: UserConfig[]): UserConfig[] | undefined => {
+    if (!base?.length) return override;
+    if (!override?.length) return base;
+    const byName = new Map<string, UserConfig>();
+    for (const u of base) byName.set(u.name, u);
+    for (const u of override) byName.set(u.name, u); // per-world wins
+    return [...byName.values()];
+  };
+
+  let entries: WorldEntryConfig[];
+  if (config.worlds?.length) {
+    entries = config.worlds.map(w => ({
+      ...w,
+      users: mergeUsers(config.users, w.users),
+      settings: (config.settings || w.settings)
+        ? { ...(config.settings ?? {}), ...(w.settings ?? {}) }
+        : undefined,
+    }));
+  } else if (config.world) {
+    entries = [{ ...config.world, users: config.users, settings: config.settings }];
+  } else {
+    throw new Error('config must contain a "world" object or a non-empty "worlds" array');
+  }
+
+  const seen = new Set<string>();
+  for (const w of entries) {
+    if (!w.id || !w.title || !w.system) {
+      throw new Error(`world entry is missing a required field (id/title/system): ${JSON.stringify({ id: w.id, title: w.title, system: w.system })}`);
+    }
+    if (seen.has(w.id)) throw new Error(`duplicate world id in config: '${w.id}'`);
+    seen.add(w.id);
+  }
+  return entries;
 }
 
 interface ManifestJson {
@@ -54,20 +105,36 @@ interface StepStatus {
   [key: string]: unknown;
 }
 
+// Per-world step group in the result file (multi-world support). One entry
+// per configured world, in config order.
+interface WorldStepResult {
+  id: string;
+  world: StepStatus;
+  settings: StepStatus | null;
+  users: StepStatus | null;
+}
+
 interface SetupResult {
   version: number;
   startedAt: string;
   finishedAt: string | null;
   foundryVersion: string | null;
   configSource: 'file' | 'defaults' | null;
-  worldId: string | null;
+  worldId: string | null;   // first configured world (compat mirror of worldIds[0])
+  worldIds: string[];       // all configured worlds, in config order
   success: boolean;
   error: string | null;
   steps: {
     eula: StepStatus | null;
+    // Canonical: one entry per configured system package (config `system` +
+    // `systems[]`). `system` mirrors the first entry for v1 consumers.
+    systems: StepStatus[];
     system: StepStatus | null;
     modules: StepStatus[];
     devModules: StepStatus | null;
+    // Canonical: one group per configured world. `world`/`settings`/`users`
+    // mirror the first world's steps for v1 consumers.
+    worlds: WorldStepResult[];
     world: StepStatus | null;
     settings: StepStatus | null;
     users: StepStatus | null;
@@ -75,15 +142,16 @@ interface SetupResult {
 }
 
 const result: SetupResult = {
-  version: 1,
+  version: 2,
   startedAt: new Date().toISOString(),
   finishedAt: null,
   foundryVersion: null,
   configSource: null,
   worldId: null,
+  worldIds: [],
   success: false,
   error: null,
-  steps: { eula: null, system: null, modules: [], devModules: null, world: null, settings: null, users: null },
+  steps: { eula: null, systems: [], system: null, modules: [], devModules: null, worlds: [], world: null, settings: null, users: null },
 };
 
 const RESULT_FILENAME = '.quicksilver-setup-result.json';
@@ -227,14 +295,25 @@ async function main() {
       settings: { 'core.nue.shownTips': true },
     };
   }
-  result.worldId = config.world.id;
+  const worlds = resolveWorlds(config);
+  result.worldIds = worlds.map(w => w.id);
+  result.worldId = worlds[0].id;
 
-  let systemVersion = '0';
-  if (config.system?.manifest) {
-    const step: StepStatus = { status: 'pending', manifest: config.system.manifest };
-    result.steps.system = step;
-    systemVersion = await recordStep(step, () => installPackage(config.system!.manifest, 'system', step)) ?? '0';
+  // Systems are installed instance-wide (Data/systems is shared by every
+  // world). Installed versions are tracked by system id so each world.json
+  // can record the version of ITS system.
+  const systemConfigs = [
+    ...(config.system?.manifest ? [config.system] : []),
+    ...(config.systems ?? []),
+  ];
+  const systemVersions: Record<string, string> = {};
+  for (const sys of systemConfigs) {
+    const step: StepStatus = { status: 'pending', manifest: sys.manifest };
+    result.steps.systems.push(step);
+    const installedVersion = await recordStep(step, () => installPackage(sys.manifest, 'system', step));
+    if (typeof step.id === 'string' && installedVersion) systemVersions[step.id] = installedVersion;
   }
+  result.steps.system = result.steps.systems[0] ?? null; // v1 compat mirror
 
   for (const mod of config.modules ?? []) {
     const step: StepStatus = { status: 'pending', manifest: mod.manifest };
@@ -245,32 +324,61 @@ async function main() {
   result.steps.devModules = { status: 'pending' };
   await recordStep(result.steps.devModules, () => installDevModules(result.steps.devModules!));
 
-  const worldStep: StepStatus = { status: 'pending' };
-  result.steps.world = worldStep;
-  const created = await recordStep(worldStep, () => createWorld(config.world, systemVersion, version));
-  worldStep.action = created ? 'created' : 'updated';
+  // When exactly one system is configured, worlds fall back to its version
+  // even if the ids don't line up — the pre-multi-world behavior.
+  const soleSystemVersion = systemConfigs.length === 1 ? Object.values(systemVersions)[0] : undefined;
 
-  // Users and settings are upserted on every run — on a fresh world this
-  // seeds them, on an existing world it applies config changes (new entries
-  // added, changed values updated, everything else left untouched), so
-  // re-provisioning an already-created world converges on the config instead
-  // of being skipped.
-  if (config.users && config.users.length > 0) {
-    const step: StepStatus = { status: 'pending' };
-    result.steps.users = step;
-    await recordStep(step, () => upsertUsers(config.world.id, config.users!, step));
+  for (const world of worlds) {
+    const worldSteps: WorldStepResult = {
+      id: world.id,
+      world: { status: 'pending' },
+      settings: null,
+      users: null,
+    };
+    result.steps.worlds.push(worldSteps);
+
+    const systemVersion = systemVersions[world.system] ?? soleSystemVersion ?? '0';
+    const created = await recordStep(worldSteps.world, () => createWorld(world, systemVersion, version));
+    worldSteps.world.action = created ? 'created' : 'updated';
+
+    // Users and settings are upserted on every run — on a fresh world this
+    // seeds them, on an existing world it applies config changes (new entries
+    // added, changed values updated, everything else left untouched), so
+    // re-provisioning an already-created world converges on the config
+    // instead of being skipped.
+    if (world.users && world.users.length > 0) {
+      const step: StepStatus = { status: 'pending' };
+      worldSteps.users = step;
+      await recordStep(step, () => upsertUsers(world.id, world.users!, step));
+    }
+    if (world.settings && Object.keys(world.settings).length > 0) {
+      const step: StepStatus = { status: 'pending' };
+      worldSteps.settings = step;
+      await recordStep(step, () => upsertSettings(world.id, world.settings!, step));
+    }
   }
-  if (config.settings && Object.keys(config.settings).length > 0) {
-    const step: StepStatus = { status: 'pending' };
-    result.steps.settings = step;
-    await recordStep(step, () => upsertSettings(config.world.id, config.settings!, step));
-  }
+
+  // v1 compat mirrors: first world's steps under the old flat keys.
+  result.steps.world = result.steps.worlds[0]?.world ?? null;
+  result.steps.settings = result.steps.worlds[0]?.settings ?? null;
+  result.steps.users = result.steps.worlds[0]?.users ?? null;
 
   // Overall success means every recorded step succeeded — non-fatal step
   // failures (e.g. an unreachable module manifest) don't abort setup, but an
   // orchestrator verifying provisioning must still be able to see them.
-  const flatSteps = Object.entries(result.steps).flatMap(([name, s]) =>
-    (Array.isArray(s) ? s : s ? [s] : []).map(step => ({ name, step })));
+  // Enumerated explicitly (not Object.entries) so the v1 compat mirrors
+  // (system/world/settings/users) aren't double-counted.
+  const flatSteps: Array<{ name: string; step: StepStatus }> = [
+    ...(result.steps.eula ? [{ name: 'eula', step: result.steps.eula }] : []),
+    ...result.steps.systems.map(step => ({ name: 'system', step })),
+    ...result.steps.modules.map(step => ({ name: 'module', step })),
+    ...(result.steps.devModules ? [{ name: 'devModules', step: result.steps.devModules }] : []),
+    ...result.steps.worlds.flatMap(w => [
+      { name: `world:${w.id}`, step: w.world },
+      ...(w.settings ? [{ name: `settings:${w.id}`, step: w.settings }] : []),
+      ...(w.users ? [{ name: `users:${w.id}`, step: w.users }] : []),
+    ]),
+  ];
   const failed = flatSteps.filter(({ step }) => step.status === 'failed');
   result.success = failed.length === 0;
   if (!result.success) {

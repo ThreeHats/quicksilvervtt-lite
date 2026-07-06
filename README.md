@@ -16,13 +16,13 @@ Foundry will be available at `http://localhost:30000` and boots directly into th
 
 On first startup the setup script automatically:
 1. Signs the software license (no EULA click required)
-2. Downloads and installs the configured system
+2. Downloads and installs the configured system(s)
 3. Downloads and installs any configured modules
 4. Copies any dev modules from `/dev-modules/`
-5. Creates the configured world
-6. Writes the configured users and settings to the world database
+5. Creates the configured world (or worlds — see [Multiple worlds](#multiple-worlds))
+6. Writes the configured users and settings to each world database
 
-Setup re-runs on every start and converges the world on the config (see [Re-provisioning](#re-provisioning) below); when nothing changed it is a no-op.
+Setup re-runs on every start and converges the world(s) on the config (see [Re-provisioning](#re-provisioning) below); when nothing changed it is a no-op.
 
 ## Configuration
 
@@ -72,6 +72,48 @@ Uncomment the volume mount in `docker-compose.yml` to use it.
 **`users`** (optional): pre-creates world users before first launch — useful for headless/automated logins. Each entry takes `name`, `role` (1=player, 2=trusted, 3=assistant GM, 4=GM; default 4), and an optional `password`. Passwords are hashed using the installed Foundry's own scheme. Omit `password` to make the user joinable with an **empty** password.
 
 > For headless/automated logins, always define the GM here. Foundry's auto-created default Gamemaster (when no `users` entry is given) stores a literal-empty password that Foundry cannot authenticate at all — so it can't be logged into programmatically.
+
+#### Multiple worlds
+
+One data dir can hold several provisioned worlds: replace the single `world` object with a `worlds` array. Each entry takes the same world fields plus optional per-world `users` and `settings`; top-level `users`/`settings` apply to **every** world, with the per-world entries merged on top (per-world wins on the same user name or setting key). Systems and modules are always installed instance-wide (`Data/systems`/`Data/modules` are shared by all worlds); to install more than one system, use the `systems` array:
+
+```json
+{
+  "worlds": [
+    {
+      "id": "world-alpha",
+      "title": "World Alpha",
+      "system": "dnd5e",
+      "settings": { "alpha-module.someKey": true }
+    },
+    {
+      "id": "world-beta",
+      "title": "World Beta",
+      "system": "pf2e",
+      "users": [ { "name": "BetaGM", "role": 4, "password": "changeme" } ]
+    }
+  ],
+  "systems": [
+    { "manifest": "https://github.com/foundryvtt/dnd5e/releases/download/release-5.0.4/system.json" },
+    { "manifest": "https://github.com/foundryvtt/pf2e/releases/latest/download/system.json" }
+  ],
+  "modules": [
+    { "manifest": "https://example.com/some-module/module.json" }
+  ],
+  "users": [
+    { "name": "Gamemaster", "role": 4, "password": "changeme" }
+  ],
+  "settings": { "core.nue.shownTips": true }
+}
+```
+
+Notes:
+
+- The single-world shape (`world` + top-level `system`/`users`/`settings`) keeps working unchanged; `worlds` takes precedence when both are present. `system` and `systems` can be combined (they are concatenated).
+- Each world's `world.json` records the version of *its* system (matched by system id from the installed manifest).
+- World ids must be unique, and every entry needs `id`/`title`/`system` — violations fail setup before anything is written.
+- Foundry still auto-launches only one world: whichever id `FOUNDRY_WORLD` names. The others are provisioned and selectable from the Setup screen (or launched by an orchestrator).
+- [Re-provisioning](#re-provisioning) applies per world — every world in the array is converged on its (merged) config on every start.
 
 ### Environment Variables
 
@@ -138,27 +180,39 @@ At the end of every provisioning run the setup script writes a machine-readable 
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "startedAt": "2026-07-05T12:00:00.000Z",
   "finishedAt": "2026-07-05T12:00:04.000Z",
   "foundryVersion": "13.351",
   "configSource": "file",
   "worldId": "my-world",
+  "worldIds": ["my-world"],
   "success": true,
   "error": null,
   "steps": {
     "eula": { "status": "ok" },
+    "systems": [ { "status": "ok", "manifest": "…", "id": "dnd5e", "version": "5.0.4" } ],
     "system": { "status": "ok", "manifest": "…", "id": "dnd5e", "version": "5.0.4" },
     "modules": [ { "status": "ok", "manifest": "…", "id": "some-module" } ],
     "devModules": { "status": "skipped", "reason": "/dev-modules not mounted" },
+    "worlds": [
+      {
+        "id": "my-world",
+        "world": { "status": "ok", "action": "created" },
+        "settings": { "status": "ok", "created": 2, "updated": 0, "unchanged": 0 },
+        "users": { "status": "ok", "created": 1, "updated": 0, "unchanged": 0 }
+      }
+    ],
     "world": { "status": "ok", "action": "created" },
-    "settings": { "status": "ok", "written": 2 },
-    "users": { "status": "ok", "written": 1 }
+    "settings": { "status": "ok", "created": 2, "updated": 0, "unchanged": 0 },
+    "users": { "status": "ok", "created": 1, "updated": 0, "unchanged": 0 }
   }
 }
 ```
 
 Each step reports `ok`, `skipped`, or `failed` (with an `error` message). `success` is `true` only when no step failed. Non-fatal step failures (e.g. an unreachable module manifest) don't abort the container — Foundry still starts — but they do set `success: false`, so always check the file rather than just the container state. The file is overwritten on every start; a fatal setup error still writes the file (with `success: false`) before the container aborts.
+
+Multi-world runs get one `steps.worlds[]` group per configured world (in config order), and `worldIds` lists them all. The flat `system`/`world`/`settings`/`users` keys (and singular `worldId`) are v1 compatibility mirrors of the first system/world and may be ignored by new consumers; `steps.systems[]` has one entry per configured system.
 
 ### Resetting Setup
 
