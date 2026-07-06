@@ -17,3 +17,5 @@ Gap work required for qsl-lite to serve as the `docker` Foundry runtime in full 
 - [x] **Machine-readable provisioning results** — write a result file (e.g. `/data/.quicksilver-setup-result.json` with per-step status/errors) so an orchestrator like gm-daemon can verify provisioning succeeded without parsing logs.
 
 - [x] **Secrets hygiene** — support `FOUNDRY_USERNAME_FILE`/`FOUNDRY_PASSWORD_FILE` (Docker secrets convention) so an orchestrator doesn't have to put foundryvtt.com credentials in plain container env.
+
+- [x] **Host-side world backups + asset bloat tracking** — scheduled `tar` archives of world directories (slot-ring retention, optional full-`Data/` archive, gzip/zstd) and `du`-based asset bloat history, configured in `foundry-config.json` (`backups`/`bloatTracking`), with an optional Discord webhook and a `Data/quicksilver/status.json` contract the foundry-server-to-server module reads. Real byte-level backups the in-world module never could take (native `createBackup` needs `!game.world`; DB files are fetch-blocked). Follow-up: a gm-daemon backup trigger that stops Foundry → runs one cycle → restarts, for byte-consistent archives.

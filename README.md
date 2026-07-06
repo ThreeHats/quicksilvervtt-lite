@@ -214,6 +214,100 @@ Each step reports `ok`, `skipped`, or `failed` (with an `error` message). `succe
 
 Multi-world runs get one `steps.worlds[]` group per configured world (in config order), and `worldIds` lists them all. The flat `system`/`world`/`settings`/`users` keys (and singular `worldId`) are v1 compatibility mirrors of the first system/world and may be ignored by new consumers; `steps.systems[]` has one entry per configured system.
 
+## World backups and asset bloat tracking
+
+Because qsl-lite owns the data volume, it can do what a Foundry module cannot from inside a live world: archive the real world databases and measure on-disk asset sizes. Both jobs are optional and configured in `foundry-config.json`. When either is enabled a lightweight scheduler starts alongside Foundry, wakes on an interval (default 600s, override with `QUICKSILVER_MAINTENANCE_INTERVAL`), and runs whatever is due.
+
+```json
+{
+  "backups": {
+    "enabled": true,
+    "hour": 4,
+    "intervalDays": 1,
+    "retention": 7,
+    "worlds": ["*"],
+    "outputDir": "/data/quicksilver-backups",
+    "includeFullData": false,
+    "compression": "gzip",
+    "webhookUrl": "https://discord.com/api/webhooks/…"
+  },
+  "bloatTracking": {
+    "enabled": true,
+    "hour": 5,
+    "intervalDays": 1,
+    "historyLength": 90,
+    "webhookUrl": "https://discord.com/api/webhooks/…"
+  }
+}
+```
+
+**`backups`** — once every `intervalDays` (default 1), at local `hour` (0–23, default 4), each selected world directory under `Data/worlds/` is archived to `outputDir`.
+
+- `worlds` — world ids, or `["*"]`/omitted for every world present.
+- `retention` — archives kept **per world** (a slot ring; older ones are deleted). Running daily with `retention: 7` keeps a week.
+- `outputDir` — default `/data/quicksilver-backups`. It sits **outside** `Data/`, so archives are never served over Foundry's unauthenticated static route. **Mount a separate volume here** for real disaster recovery — the default lives on the same volume as the data it backs up.
+- `includeFullData` — also archive the entire `Data/` directory (systems, modules, all assets) each run. Heavy; off by default.
+- `compression` — `gzip` (default, universally available), `zstd` (used only when the `zstd` binary is present, else falls back to gzip), or `none`.
+- `webhookUrl` / `webhookUrlFile` — optional Discord webhook posted on each run (success/failure + per-world sizes). `webhookUrlFile` reads the URL from a file (docker-secret friendly). The URL is never written to logs or to the status file.
+
+> **Live-world consistency caveat.** Backups run against a *running* world, so the LevelDB files can shift mid-archive. `tar` reports this (exit 1) and the run records a per-archive warning but still succeeds — the archive is restorable, just not guaranteed byte-consistent for a document written during the exact archive window. For a byte-perfect backup, an orchestrator should stop the container, run one cycle, and restart (the gm-daemon backup trigger on the quicksilver roadmap).
+
+**`bloatTracking`** — once every `intervalDays` at local `hour` (default 5), `du` measures each top-level `Data/` directory and each world, recording totals and deltas against the previous scan into the status file's bounded `history` (`historyLength` samples, default 90). Optional Discord report with the same webhook options.
+
+### Backup status file (the module-facing contract)
+
+Both jobs write a versioned JSON summary to `Data/quicksilver/status.json` — under `Data/`, so it is fetchable over Foundry's static route (unlike the archives and the setup-result file, which are not). This is the contract the [foundry-server-to-server](https://github.com/ThreeHats/foundry-server-to-server) module reads to surface backup/bloat state in-world; it contains only sizes, timestamps, filenames, and schedule — **no secrets** (the webhook URL is reduced to a `webhookConfigured` boolean).
+
+```json
+{
+  "version": 1,
+  "generator": "quicksilvervtt-lite",
+  "generatedAt": "2026-07-06T04:00:12.000Z",
+  "backups": {
+    "enabled": true,
+    "schedule": { "hour": 4, "intervalDays": 1 },
+    "retention": 7,
+    "outputDir": "/data/quicksilver-backups",
+    "worlds": ["my-world"],
+    "webhookConfigured": true,
+    "lastRun": {
+      "startedAt": "2026-07-06T04:00:08.000Z",
+      "finishedAt": "2026-07-06T04:00:12.000Z",
+      "status": "ok",
+      "error": null,
+      "archives": [
+        { "world": "my-world", "file": "my-world.2026-07-06_04-00-08-000Z.tar.gz",
+          "sizeBytes": 1048576, "status": "ok", "warning": null }
+      ]
+    },
+    "archives": [
+      { "world": "my-world", "file": "my-world.2026-07-06_04-00-08-000Z.tar.gz",
+        "sizeBytes": 1048576, "createdAt": "2026-07-06T04:00:12.000Z" }
+    ],
+    "history": [
+      { "startedAt": "2026-07-06T04:00:08.000Z", "status": "ok", "totalBytes": 1048576, "archiveCount": 1 }
+    ]
+  },
+  "bloat": {
+    "enabled": true,
+    "schedule": { "hour": 5, "intervalDays": 1 },
+    "dataDir": "/data/Data",
+    "lastScanAt": "2026-07-06T05:00:03.000Z",
+    "totalBytes": 524288000,
+    "directories": [ { "path": "worlds", "bytes": 400000000, "deltaBytes": 1048576 } ],
+    "worlds": [ { "id": "my-world", "bytes": 400000000, "deltaBytes": 1048576 } ],
+    "webhookConfigured": false,
+    "history": [
+      { "scanAt": "2026-07-06T05:00:03.000Z", "totalBytes": 524288000, "directories": { "worlds": 400000000 } }
+    ]
+  }
+}
+```
+
+Contract rules: `version` is bumped on breaking changes; `backups`/`bloat` are `null` when that job is disabled. `lastRun`/`lastScanAt` are `null` until the first run, so the module can distinguish "configured, not yet run" from "never configured". `lastRun.status` is `ok`, `partial` (some worlds failed), or `failed` (all failed). `deltaBytes` compares against the previous scan (0 on the first). Sizes are bytes; `du`-block usage for directories, archive file size for backups.
+
+The orphaned-asset report (assets no world document references) stays in the module, not here — it needs Foundry document references that only the in-world client can see.
+
 ### Resetting Setup
 
 ```bash
