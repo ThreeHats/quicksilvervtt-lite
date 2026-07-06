@@ -18,6 +18,18 @@ interface PackageConfig {
   manifest: string;
 }
 
+// A bundle from the foundry-module-bundler-server. Either `id` (resolved against
+// `server`, default the public base) or a direct `manifest` URL. `token`/`tokenFile`
+// carry an optional bearer token for private/paid bundles (tokenFile is docker-secret
+// friendly — mirrors backup.ts `webhookUrlFile`).
+interface BundleConfig {
+  id?: string;
+  server?: string;
+  manifest?: string;
+  token?: string;
+  tokenFile?: string;
+}
+
 interface UserConfig {
   name: string;
   password?: string;
@@ -39,6 +51,7 @@ interface Config {
   system?: PackageConfig;       // single system (backward compatible)
   systems?: PackageConfig[];    // additional systems (multi-world with mixed systems)
   modules?: PackageConfig[];
+  bundles?: BundleConfig[];     // module bundles from the foundry-module-bundler-server
   settings?: Record<string, unknown>; // single-world: the world's settings; multi-world: applied to every world
   users?: UserConfig[];               // single-world: the world's users;    multi-world: applied to every world
 }
@@ -91,6 +104,31 @@ interface ManifestJson {
   [key: string]: unknown;
 }
 
+// The bundler-server returns a Foundry module.json wrapper whose
+// relationships.requires[] name the bundle's members. Each member's `manifest`
+// is itself a module-manifest URL. We consume this shape; we don't define it.
+interface BundleMemberRequirement {
+  id?: string;
+  type?: string;
+  manifest?: string;
+  notes?: string;
+  compatibility?: { verified?: string };
+  [key: string]: unknown;
+}
+
+interface BundleManifestJson {
+  id?: string;
+  relationships?: { requires?: BundleMemberRequirement[] };
+  [key: string]: unknown;
+}
+
+// A resolved bearer token plus the origin it may be sent to — never leaked to a
+// different origin (e.g. github/foundryvtt.com) when installing bundle members.
+interface BundleAuth {
+  token: string;
+  origin: string;
+}
+
 interface FoundryVersion {
   full: string;   // e.g. "13.351"
   major: string;  // e.g. "13"
@@ -114,6 +152,21 @@ interface WorldStepResult {
   users: StepStatus | null;
 }
 
+// One entry per configured bundle, in config order. `modules[]` records a
+// per-member StepStatus (same shape installPackage writes). `status` is 'failed'
+// only when the bundle manifest itself couldn't be resolved/fetched — a failed
+// member is recorded in `modules[]` (and folded into result.success) without
+// failing the whole bundle. Additive to the v2 result contract.
+interface BundleStepResult {
+  status: 'pending' | 'ok' | 'skipped' | 'failed';
+  id: string | null;
+  server: string | null;
+  manifest: string | null;
+  modules: StepStatus[];
+  error?: string;
+  [key: string]: unknown;
+}
+
 interface SetupResult {
   version: number;
   startedAt: string;
@@ -132,6 +185,8 @@ interface SetupResult {
     system: StepStatus | null;
     modules: StepStatus[];
     devModules: StepStatus | null;
+    // One entry per configured bundle, in config order (additive v2 key).
+    bundles: BundleStepResult[];
     // Canonical: one group per configured world. `world`/`settings`/`users`
     // mirror the first world's steps for v1 consumers.
     worlds: WorldStepResult[];
@@ -151,7 +206,7 @@ const result: SetupResult = {
   worldIds: [],
   success: false,
   error: null,
-  steps: { eula: null, systems: [], system: null, modules: [], devModules: null, worlds: [], world: null, settings: null, users: null },
+  steps: { eula: null, systems: [], system: null, modules: [], devModules: null, bundles: [], worlds: [], world: null, settings: null, users: null },
 };
 
 const RESULT_FILENAME = '.quicksilver-setup-result.json';
@@ -324,6 +379,15 @@ async function main() {
   result.steps.devModules = { status: 'pending' };
   await recordStep(result.steps.devModules, () => installDevModules(result.steps.devModules!));
 
+  // Bundles after modules so explicitly-listed modules win the dedupe (a member
+  // whose Data/modules/<id> dir already exists is skipped by installPackage), and
+  // before worlds so world creation still runs last.
+  for (const bundle of config.bundles ?? []) {
+    const entry: BundleStepResult = { status: 'pending', id: bundle.id ?? null, server: null, manifest: null, modules: [] };
+    result.steps.bundles.push(entry);
+    await installBundle(bundle, entry);
+  }
+
   // When exactly one system is configured, worlds fall back to its version
   // even if the ids don't line up — the pre-multi-world behavior.
   const soleSystemVersion = systemConfigs.length === 1 ? Object.values(systemVersions)[0] : undefined;
@@ -373,6 +437,10 @@ async function main() {
     ...result.steps.systems.map(step => ({ name: 'system', step })),
     ...result.steps.modules.map(step => ({ name: 'module', step })),
     ...(result.steps.devModules ? [{ name: 'devModules', step: result.steps.devModules }] : []),
+    ...result.steps.bundles.flatMap(b => [
+      { name: `bundle:${b.id ?? b.manifest}`, step: b as StepStatus },
+      ...b.modules.map(step => ({ name: `bundle-module:${typeof step.id === 'string' ? step.id : (b.id ?? '?')}`, step })),
+    ]),
     ...result.steps.worlds.flatMap(w => [
       { name: `world:${w.id}`, step: w.world },
       ...(w.settings ? [{ name: `settings:${w.id}`, step: w.settings }] : []),
@@ -389,11 +457,23 @@ async function main() {
   console.log('[quicksilver] Setup complete');
 }
 
-async function installPackage(manifestUrl: string, type: 'system' | 'module', step: StepStatus): Promise<string | null> {
+// Authorization header for a bundle-gated fetch, but only when `url` is on the
+// same origin as the bundle server — so a token is never leaked to a member's
+// github/foundryvtt.com manifest or download URL.
+function bundleAuthHeaders(auth: BundleAuth | undefined, url: string): Record<string, string> | undefined {
+  if (!auth) return undefined;
+  try {
+    if (new URL(url).origin === auth.origin) return { Authorization: `Bearer ${auth.token}` };
+  } catch { /* malformed url — send no header */ }
+  return undefined;
+}
+
+async function installPackage(manifestUrl: string, type: 'system' | 'module', step: StepStatus, auth?: BundleAuth): Promise<string | null> {
   console.log(`[quicksilver] Fetching ${type} manifest: ${manifestUrl}`);
   let manifest: ManifestJson;
   try {
-    const res = await fetch(manifestUrl);
+    const headers = bundleAuthHeaders(auth, manifestUrl);
+    const res = await fetch(manifestUrl, headers ? { headers } : undefined);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     manifest = (await res.json()) as ManifestJson;
   } catch (err) {
@@ -431,10 +511,99 @@ async function installPackage(manifestUrl: string, type: 'system' | 'module', st
   }
 
   console.log(`[quicksilver] Downloading ${type} '${id}' from ${downloadUrl}`);
-  await downloadAndExtract(downloadUrl, targetDir);
+  await downloadAndExtract(downloadUrl, targetDir, auth);
   console.log(`[quicksilver] Installed ${type}: ${id} v${manifest.version ?? '?'}`);
   step.detail = 'installed';
   return manifest.version ?? null;
+}
+
+const DEFAULT_BUNDLE_SERVER = 'https://foundry-module-bundler.fly.dev';
+
+// A bundle either names an `id` (resolved against `server`, default the public
+// base) → <server>/bundle/<id>/manifest, or gives a direct `manifest` URL.
+function resolveBundleManifestUrl(bundle: BundleConfig): { manifest: string; server: string | null } {
+  if (bundle.manifest) return { manifest: bundle.manifest, server: null };
+  if (bundle.id) {
+    const server = (bundle.server ?? DEFAULT_BUNDLE_SERVER).replace(/\/+$/, '');
+    return { manifest: `${server}/bundle/${bundle.id}/manifest`, server };
+  }
+  throw new Error('bundle entry needs an "id" or a "manifest" URL');
+}
+
+// Bearer token from `tokenFile` (docker-secret friendly — mirrors backup.ts
+// resolveWebhookUrl) or inline `token`. Trailing whitespace/newlines stripped.
+async function resolveBundleToken(bundle: BundleConfig): Promise<string> {
+  if (bundle.tokenFile) {
+    try {
+      return (await readFile(bundle.tokenFile, 'utf8')).trim();
+    } catch (err) {
+      console.warn(`[quicksilver] Could not read bundle tokenFile ${bundle.tokenFile}: ${err}`);
+      return '';
+    }
+  }
+  return (bundle.token ?? '').trim();
+}
+
+// Install every module member of a bundle. Fetches the bundle manifest, then runs
+// the same installPackage logic on each relationships.requires[] entry with
+// type==="module" (the wrapper module itself is never installed). A member that
+// fails (e.g. a premium member needing the operator's own Foundry auth) is
+// recorded and skipped, not aborted. Members already present — an explicit
+// module, a dev module, or an earlier bundle's member — are skipped by
+// installPackage, so first install wins on both presence and version.
+async function installBundle(bundle: BundleConfig, entry: BundleStepResult) {
+  let manifestUrl: string;
+  try {
+    const resolved = resolveBundleManifestUrl(bundle);
+    manifestUrl = resolved.manifest;
+    entry.manifest = resolved.manifest;
+    entry.server = resolved.server;
+  } catch (err) {
+    entry.status = 'failed';
+    entry.error = err instanceof Error ? err.message : String(err);
+    return;
+  }
+
+  const token = await resolveBundleToken(bundle);
+  let auth: BundleAuth | undefined;
+  if (token) {
+    try {
+      auth = { token, origin: new URL(manifestUrl).origin };
+    } catch { /* bad manifest url — the fetch below reports it */ }
+  }
+
+  console.log(`[quicksilver] Fetching bundle manifest: ${manifestUrl}`);
+  let manifest: BundleManifestJson;
+  try {
+    const headers = bundleAuthHeaders(auth, manifestUrl);
+    const res = await fetch(manifestUrl, headers ? { headers } : undefined);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    manifest = (await res.json()) as BundleManifestJson;
+  } catch (err) {
+    console.error(`[quicksilver] Failed to fetch bundle manifest ${manifestUrl}: ${err}`);
+    entry.status = 'failed';
+    entry.error = `failed to fetch bundle manifest: ${err instanceof Error ? err.message : String(err)}`;
+    return;
+  }
+
+  const members = (manifest.relationships?.requires ?? [])
+    .filter((r): r is BundleMemberRequirement & { manifest: string } => r.type === 'module' && typeof r.manifest === 'string');
+  console.log(`[quicksilver] Bundle ${entry.id ?? manifestUrl}: installing ${members.length} module member(s)`);
+
+  for (const member of members) {
+    const step: StepStatus = { status: 'pending', manifest: member.manifest };
+    entry.modules.push(step);
+    try {
+      await installPackage(member.manifest, 'module', step, auth);
+    } catch (err) {
+      // installPackage throws only on a download/extract failure (a bad manifest
+      // is caught inside it). Record and move on so one bad member doesn't abort.
+      if (step.status === 'pending') step.status = 'failed';
+      if (!step.error) step.error = err instanceof Error ? err.message : String(err);
+    }
+    if (step.status === 'pending') step.status = 'ok';
+  }
+  entry.status = 'ok';
 }
 
 async function installDevModules(step: StepStatus) {
@@ -714,12 +883,13 @@ function generateFoundryId(): string {
   return Array.from(bytes).map(b => chars[b % chars.length]).join('');
 }
 
-async function downloadAndExtract(url: string, targetDir: string) {
+async function downloadAndExtract(url: string, targetDir: string, auth?: BundleAuth) {
   const tmpDir = `${targetDir}.tmp`;
   await mkdir(tmpDir, { recursive: true });
 
   try {
-    const res = await fetch(url);
+    const headers = bundleAuthHeaders(auth, url);
+    const res = await fetch(url, headers ? { headers } : undefined);
     if (!res.ok) throw new Error(`Failed to download ${url}: HTTP ${res.status}`);
 
     const nodeStream = Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]);
@@ -755,10 +925,15 @@ async function pathExists(p: string): Promise<boolean> {
   return stat(p).then(() => true).catch(() => false);
 }
 
-main().catch(async err => {
-  console.error('[quicksilver] Setup failed:', err);
-  result.success = false;
-  if (!result.error) result.error = err instanceof Error ? err.message : String(err);
-  await writeResultFile();
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch(async err => {
+    console.error('[quicksilver] Setup failed:', err);
+    result.success = false;
+    if (!result.error) result.error = err instanceof Error ? err.message : String(err);
+    await writeResultFile();
+    process.exit(1);
+  });
+}
+
+export { main, installBundle, resolveBundleManifestUrl, resolveBundleToken, bundleAuthHeaders, result };
+export type { Config, BundleConfig, BundleStepResult, SetupResult };
