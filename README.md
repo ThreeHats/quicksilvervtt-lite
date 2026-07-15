@@ -277,7 +277,7 @@ Multi-world runs get one `steps.worlds[]` group per configured world (in config 
 
 ## World backups and asset bloat tracking
 
-Because qsl-lite owns the data volume, it can do what a Foundry module cannot from inside a live world: archive the real world databases and measure on-disk asset sizes. Both jobs are optional and configured in `foundry-config.json`. When either is enabled a lightweight scheduler starts alongside Foundry, wakes on an interval (default 600s, override with `QUICKSILVER_MAINTENANCE_INTERVAL`), and runs whatever is due.
+Because qsl-lite owns the data volume, it can do what a Foundry module cannot from inside a live world: back up the real world databases, measure on-disk asset sizes, report host disk usage, and find duplicated uploads. Both jobs are optional and configured in `foundry-config.json`. When either is enabled a lightweight scheduler starts alongside Foundry, wakes on an interval (default 600s, override with `QUICKSILVER_MAINTENANCE_INTERVAL`), and runs whatever is due.
 
 ```json
 {
@@ -285,11 +285,12 @@ Because qsl-lite owns the data volume, it can do what a Foundry module cannot fr
     "enabled": true,
     "hour": 4,
     "intervalDays": 1,
-    "retention": 7,
+    "retention": 14,
     "worlds": ["*"],
-    "outputDir": "/data/quicksilver-backups",
+    "outputDir": "/backups",
     "includeFullData": false,
-    "compression": "gzip",
+    "mode": "archive",
+    "compression": "zstd",
     "webhookUrl": "https://discord.com/api/webhooks/…"
   },
   "bloatTracking": {
@@ -297,23 +298,32 @@ Because qsl-lite owns the data volume, it can do what a Foundry module cannot fr
     "hour": 5,
     "intervalDays": 1,
     "historyLength": 90,
+    "minFreePercent": 10,
+    "duplicateScan": true,
+    "duplicateMinBytes": 65536,
     "webhookUrl": "https://discord.com/api/webhooks/…"
   }
 }
 ```
 
-**`backups`** — once every `intervalDays` (default 1), at local `hour` (0–23, default 4), each selected world directory under `Data/worlds/` is archived to `outputDir`.
+**`backups`** — once every `intervalDays` (default 1), at local `hour` (0–23, default 4), each selected world directory under `Data/worlds/` is backed up to `outputDir`.
 
 - `worlds` — world ids, or `["*"]`/omitted for every world present.
-- `retention` — archives kept **per world** (a slot ring; older ones are deleted). Running daily with `retention: 7` keeps a week.
-- `outputDir` — default `/data/quicksilver-backups`. It sits **outside** `Data/`, so archives are never served over Foundry's unauthenticated static route. **Mount a separate volume here** for real disaster recovery — the default lives on the same volume as the data it backs up.
-- `includeFullData` — also archive the entire `Data/` directory (systems, modules, all assets) each run. Heavy; off by default.
-- `compression` — `gzip` (default, universally available), `zstd` (used only when the `zstd` binary is present, else falls back to gzip), or `none`.
+- `retention` — snapshots kept **per world** (a slot ring; older ones are deleted). Running daily with `retention: 14` keeps two weeks.
+- `outputDir` — default `/data/quicksilver-backups`. It sits **outside** `Data/`, so snapshots are never served over Foundry's unauthenticated static route. **Bind-mount a host path or a separate volume here** for real disaster recovery, e.g. `-v /srv/foundry-backups:/backups` (then set `"outputDir": "/backups"`); the default lives on the same volume as the data it backs up. Because the archives land on a host mount, they survive the container's ephemeral layer and you can zip or `rsync` them onward to offsite storage.
+- `mode` — `archive` (default) writes one compressed tarball per world per run; `mirror` keeps an **incremental snapshot tree** instead: each run `rsync`s the world into a fresh timestamped directory, hardlinking files unchanged since the previous snapshot (`--link-dest`). Every snapshot is a full, directly-browsable copy, but only changed files cost new disk or copy time — fast, and light on the DB. `retention` bounds the number of snapshot dirs. (Mirror needs `rsync`; if it's missing the run falls back to a full copy.)
+- `includeFullData` — also back up the entire `Data/` directory (systems, modules, all assets) each run. Heavy; off by default.
+- `compression` (archive mode) — `gzip` (default, universally available), `zstd` (multithreaded, `zstd -T0`, so it uses every host core the container can see; used only when the `zstd` binary is present, else falls back to gzip), or `none` (uncompressed tar). For an uncompressed *incremental* dump use `mode: "mirror"` rather than `compression: "none"`.
 - `webhookUrl` / `webhookUrlFile` — optional Discord webhook posted on each run (success/failure + per-world sizes). `webhookUrlFile` reads the URL from a file (docker-secret friendly). The URL is never written to logs or to the status file.
 
-> **Live-world consistency caveat.** Backups run against a *running* world, so the LevelDB files can shift mid-archive. `tar` reports this (exit 1) and the run records a per-archive warning but still succeeds — the archive is restorable, just not guaranteed byte-consistent for a document written during the exact archive window. For a byte-perfect backup, an orchestrator should stop the container, run one cycle, and restart (the gm-daemon backup trigger on the quicksilver roadmap).
+> **Live-world consistency caveat.** Backups run against a *running* world, so the LevelDB files can shift mid-copy. `tar` (exit 1) and `rsync` (exit 24) both report this and the run records a per-snapshot warning but still succeeds — the snapshot is restorable, just not guaranteed byte-consistent for a document written during the exact copy window. Mirror mode keeps that window short (only changed files are transferred). For a byte-perfect backup, an orchestrator should stop the container, run one cycle, and restart (the gm-daemon backup trigger on the quicksilver roadmap).
 
-**`bloatTracking`** — once every `intervalDays` at local `hour` (default 5), `du` measures each top-level `Data/` directory and each world, recording totals and deltas against the previous scan into the status file's bounded `history` (`historyLength` samples, default 90). Optional Discord report with the same webhook options.
+**`bloatTracking`** — once every `intervalDays` at local `hour` (default 5), `du` measures each top-level `Data/` directory and each world, recording totals and deltas against the previous scan into the status file's bounded `history` (`historyLength` samples, default 90). The same job also reports host disk usage and scans for duplicated uploads. Optional Discord report with the same webhook options; when space is low the report is flagged as a warning.
+
+- `minFreePercent` / `minFreeBytes` — warn (log + Discord) when the data volume's free space drops below this share or byte count. Free space is measured with `statfs` on `FOUNDRY_DATA`.
+- `duplicateScan` (default on) — scan for **byte-identical** files across the worlds and other user-data dirs (`systems`/`modules` and LevelDB stores are skipped) and report how many duplicate groups exist and how many bytes are wasted. This catches the classic Foundry bloat where players re-upload the same token or map. Files are grouped by size first and only same-size files are hashed (sha256), so the scan is cheap.
+- `duplicateMinBytes` — ignore files smaller than this in the duplicate scan (default 65536, i.e. 64 KiB), so tiny incidental files don't dominate the report.
+- `scanDirs` — optional explicit list of directories to scan for duplicates, overriding the default (all non-package `Data/` subdirectories).
 
 ### Backup status file (the module-facing contract)
 
@@ -327,6 +337,7 @@ Both jobs write a versioned JSON summary to `Data/quicksilver/status.json` — u
   "backups": {
     "enabled": true,
     "schedule": { "hour": 4, "intervalDays": 1 },
+    "mode": "archive",
     "retention": 7,
     "outputDir": "/data/quicksilver-backups",
     "worlds": ["my-world"],
@@ -357,6 +368,14 @@ Both jobs write a versioned JSON summary to `Data/quicksilver/status.json` — u
     "totalBytes": 524288000,
     "directories": [ { "path": "worlds", "bytes": 400000000, "deltaBytes": 1048576 } ],
     "worlds": [ { "id": "my-world", "bytes": 400000000, "deltaBytes": 1048576 } ],
+    "disk": { "path": "/data", "totalBytes": 50000000000, "freeBytes": 20000000000, "usedBytes": 30000000000, "usedPercent": 60 },
+    "lowSpace": false,
+    "duplicates": {
+      "scanned": true,
+      "groups": 3,
+      "wastedBytes": 12582912,
+      "top": [ { "hash": "…", "sizeBytes": 4194304, "count": 2, "paths": ["worlds/my-world/scenes/map.webp", "worlds/my-world/tokens/map.webp"] } ]
+    },
     "webhookConfigured": false,
     "history": [
       { "scanAt": "2026-07-06T05:00:03.000Z", "totalBytes": 524288000, "directories": { "worlds": 400000000 } }
@@ -365,7 +384,7 @@ Both jobs write a versioned JSON summary to `Data/quicksilver/status.json` — u
 }
 ```
 
-Contract rules: `version` is bumped on breaking changes; `backups`/`bloat` are `null` when that job is disabled. `lastRun`/`lastScanAt` are `null` until the first run, so the module can distinguish "configured, not yet run" from "never configured". `lastRun.status` is `ok`, `partial` (some worlds failed), or `failed` (all failed). `deltaBytes` compares against the previous scan (0 on the first). Sizes are bytes; `du`-block usage for directories, archive file size for backups.
+Contract rules: `version` is bumped on breaking changes; new keys (`backups.mode`, `bloat.disk`/`lowSpace`/`duplicates`) are additive and safe for older consumers to ignore. `backups`/`bloat` are `null` when that job is disabled. `lastRun`/`lastScanAt` are `null` until the first run, so the module can distinguish "configured, not yet run" from "never configured". `lastRun.status` is `ok`, `partial` (some worlds failed), or `failed` (all failed). `deltaBytes` compares against the previous scan (0 on the first). `disk` is `null` where `statfs` is unavailable; `lowSpace` reflects the `minFreePercent`/`minFreeBytes` thresholds; `duplicates` is `null` when `duplicateScan` is off. Sizes are bytes; `du`-block usage for directories, file size for archives (or `du` of the tree for mirror snapshots).
 
 The orphaned-asset report (assets no world document references) stays in the module, not here — it needs Foundry document references that only the in-world client can see.
 

@@ -35,19 +35,25 @@
     "some-module.someSettingKey": "some-value"
   },
   "backups": {
+    "comment": "mode: 'archive' (tarball per world; compression gzip|zstd|none) or 'mirror' (rsync incremental snapshot tree). Bind-mount a host path at outputDir for real disaster recovery.",
     "enabled": true,
     "hour": 4,
     "intervalDays": 1,
-    "retention": 7,
+    "retention": 14,
     "worlds": ["*"],
-    "outputDir": "/data/quicksilver-backups",
+    "outputDir": "/backups",
     "includeFullData": false,
-    "compression": "gzip"
+    "mode": "archive",
+    "compression": "zstd"
   },
   "bloatTracking": {
+    "comment": "Also reports host disk free space (warns below minFreePercent/minFreeBytes) and scans for byte-identical duplicated uploads.",
     "enabled": true,
     "hour": 5,
     "intervalDays": 1,
-    "historyLength": 90
+    "historyLength": 90,
+    "minFreePercent": 10,
+    "duplicateScan": true,
+    "duplicateMinBytes": 65536
   }
 }
