@@ -15,7 +15,7 @@ docker compose up -d
 Foundry will be available at `http://localhost:30000` and boots directly into the configured world.
 
 On first startup the setup script automatically:
-1. Signs the software license (no EULA click required)
+1. Signs the software license so there's no EULA click — when a license key is available (see [First-run license and EULA](#first-run-license-and-eula))
 2. Downloads and installs the configured system(s)
 3. Downloads and installs any configured modules
 4. Copies any dev modules from `/dev-modules/`
@@ -23,6 +23,21 @@ On first startup the setup script automatically:
 6. Writes the configured users and settings to each world database
 
 Setup re-runs on every start and converges the world(s) on the config (see [Re-provisioning](#re-provisioning) below); when nothing changed it is a no-op.
+
+## First-run license and EULA
+
+The image can accept Foundry's license agreement for you, so the server boots straight into your world with no browser click. Automated signing needs your **license key** available inside the container as `FOUNDRY_LICENSE_KEY` — which happens one of two ways:
+
+- **Login credentials (recommended).** Set `FOUNDRY_USERNAME` + `FOUNDRY_PASSWORD` (the Quick Start `.env` does exactly this). felddy logs into your Foundry account to download the software, and quicksilver reads your license key from that same authenticated session — you never have to copy the key anywhere.
+- **License key directly.** Set `FOUNDRY_LICENSE_KEY` (or `FOUNDRY_LICENSE_KEY_FILE` for a Docker secret) to the 24-character key from your account's [Purchased Software Licenses](https://foundryvtt.com/me/licenses) page. Pair this with felddy's **presigned download URL** (`FOUNDRY_RELEASE_URL`, the timed link on that same page) when you'd rather not put your account password in the container at all.
+
+If neither is present, you'll see this in the logs on first boot:
+
+```
+[quicksilver] FOUNDRY_LICENSE_KEY not set, skipping auto-sign (EULA click required on first run)
+```
+
+That is **not an error**. Foundry simply boots to the license page; accept the EULA once in the browser and it's remembered. Everything else (world/system/module provisioning) still runs. Note that `FOUNDRY_RELEASE_URL` on its own lets felddy *download* Foundry but does not carry your license key, so pair it with `FOUNDRY_LICENSE_KEY` for hands-off signing.
 
 ## Configuration
 
@@ -149,8 +164,10 @@ Bundles are installed **after** `modules`/dev modules and before world creation,
 
 | Variable | Description | Default |
 |---|---|---|
-| `FOUNDRY_USERNAME` | Foundry account email | — |
+| `FOUNDRY_USERNAME` | Foundry account email (enables EULA auto-signing — see [First-run license and EULA](#first-run-license-and-eula)) | — |
 | `FOUNDRY_PASSWORD` | Foundry account password | — |
+| `FOUNDRY_LICENSE_KEY` | 24-char license key; set directly to auto-sign the EULA without login credentials | — |
+| `FOUNDRY_RELEASE_URL` | felddy's presigned/timed download URL (alternative to login for the Foundry download) | — |
 | `FOUNDRY_ADMIN_KEY` | Admin password for this instance | — |
 | `FOUNDRY_WORLD` | World ID to auto-launch | `my-world` |
 | `FOUNDRY_VERSION` | Full Foundry version (e.g. `13.351`) | `13.351` |
