@@ -18,6 +18,7 @@
 import { spawn } from 'child_process';
 import { mkdir, readdir, stat, readFile, writeFile, rm, rename } from 'fs/promises';
 import { join } from 'path';
+import { DATA_DIR, pathExists, readConfigFile } from './common';
 
 interface BackupConfig {
   enabled?: boolean;
@@ -46,8 +47,6 @@ interface Config {
   bloatTracking?: BloatConfig;
 }
 
-const DATA_DIR = process.env.FOUNDRY_DATA ?? '/data';
-const CONFIG_PATH = process.env.QUICKSILVER_CONFIG ?? '/foundry-config.json';
 // Foundry serves everything under Data/ over HTTP, so the status file the
 // module fetches lives there; the scheduling state (last-run timestamps) is a
 // dotfile at the data root, out of Foundry's reach, like the setup-result file.
@@ -59,21 +58,14 @@ const DEFAULT_BACKUP_DIR = join(DATA_DIR, 'quicksilver-backups');
 const CONTRACT_VERSION = 1;
 const CHECK_INTERVAL_SECONDS = Number(process.env.QUICKSILVER_MAINTENANCE_INTERVAL) || 600;
 const DAY_MS = 24 * 60 * 60 * 1000;
+// Default local run hours when the config doesn't set one.
+const BACKUP_HOUR = 4;
+const BLOAT_HOUR = 5;
 
 const log = (msg: string) => console.log(`[quicksilver] ${msg}`);
 
-async function pathExists(p: string): Promise<boolean> {
-  return stat(p).then(() => true).catch(() => false);
-}
-
 async function loadConfig(): Promise<Config> {
-  try {
-    const s = await stat(CONFIG_PATH).catch(() => null);
-    if (!s?.isFile()) return {};
-    return JSON.parse(await readFile(CONFIG_PATH, 'utf8')) as Config;
-  } catch {
-    return {};
-  }
+  return ((await readConfigFile()) ?? {}) as Config;
 }
 
 // ── Scheduling ────────────────────────────────────────────────────────────────
@@ -226,6 +218,29 @@ function hasBinary(name: string): Promise<boolean> {
   return run('sh', ['-c', `command -v ${name} >/dev/null 2>&1`]).then(c => c === 0).catch(() => false);
 }
 
+// tar piped into zstd, spawned without a shell (world ids/paths are never
+// shell-parsed) and with BOTH exit codes observed — a `sh -c` pipeline reports
+// only zstd's, recording a truncated archive as ok when tar fails. Returns
+// tar's exit code (so 1 keeps its live-world-warning meaning), folded to >=2
+// when zstd fails.
+function runTarZstd(parent: string, name: string, tmp: string): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const tar = spawn('tar', ['-cf', '-', '-C', parent, name], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const zstd = spawn('zstd', ['-q', '-o', tmp], { stdio: ['pipe', 'ignore', 'inherit'] });
+    tar.stdout.pipe(zstd.stdin);
+    tar.on('error', reject);
+    zstd.on('error', reject);
+    let tarCode: number | null = null;
+    let zstdCode: number | null = null;
+    const finish = () => {
+      if (tarCode === null || zstdCode === null) return;
+      resolve(zstdCode !== 0 ? Math.max(zstdCode, 2) : tarCode);
+    };
+    tar.on('close', code => { tarCode = code ?? 0; finish(); });
+    zstd.on('close', code => { zstdCode = code ?? 0; finish(); });
+  });
+}
+
 function stamp(): string {
   return new Date().toISOString().replace(/[:.]/g, '-').replace('T', '_');
 }
@@ -245,7 +260,7 @@ async function archiveDir(
 
   let code: number;
   if (useZstd) {
-    code = await run('sh', ['-c', `tar -cf - -C "${parent}" "${name}" | zstd -q -o "${tmp}"`]);
+    code = await runTarZstd(parent, name, tmp);
   } else {
     const flags = compression === 'none' ? '-cf' : '-czf';
     code = await run('tar', [flags, tmp, '-C', parent, name]);
@@ -283,7 +298,7 @@ async function resolveBackupWorlds(cfg: BackupConfig): Promise<string[]> {
 
 async function runBackup(cfg: BackupConfig, status: StatusFile): Promise<void> {
   const startedAt = new Date();
-  const retention = Math.max(1, Math.min(60, Math.floor(cfg.retention ?? 7)));
+  const retention = clampRetention(cfg.retention);
   const compression = cfg.compression ?? 'gzip';
   const outputDir = cfg.outputDir ?? DEFAULT_BACKUP_DIR;
   const worlds = await resolveBackupWorlds(cfg);
@@ -333,7 +348,7 @@ async function runBackup(cfg: BackupConfig, status: StatusFile): Promise<void> {
 
   status.backups = {
     enabled: true,
-    schedule: { hour: clampHour(cfg.hour, 4), intervalDays: Math.max(1, Math.floor(cfg.intervalDays ?? 1)) },
+    schedule: { hour: clampHour(cfg.hour, BACKUP_HOUR), intervalDays: clampDays(cfg.intervalDays) },
     retention,
     outputDir,
     worlds,
@@ -418,7 +433,7 @@ async function runBloat(cfg: BloatConfig, status: StatusFile): Promise<void> {
 
   status.bloat = {
     enabled: true,
-    schedule: { hour: clampHour(cfg.hour, 5), intervalDays: Math.max(1, Math.floor(cfg.intervalDays ?? 1)) },
+    schedule: { hour: clampHour(cfg.hour, BLOAT_HOUR), intervalDays: clampDays(cfg.intervalDays) },
     dataDir: FOUNDRY_DATA,
     lastScanAt: scanAt,
     totalBytes,
@@ -455,6 +470,17 @@ function clampHour(hour: number | undefined, fallback: number): number {
   return Number.isFinite(n) && n >= 0 && n <= 23 ? n : fallback;
 }
 
+// Single source of truth for the schedule/retention defaults: baseStatus
+// advertises these in the status file and runOnce schedules with them — they
+// must agree.
+function clampDays(days: number | undefined): number {
+  return Math.max(1, Math.floor(days ?? 1));
+}
+
+function clampRetention(retention: number | undefined): number {
+  return Math.max(1, Math.min(60, Math.floor(retention ?? 7)));
+}
+
 // Baseline status reflecting config even before the first run, so the module
 // can show "configured, not yet run" instead of nothing. A disabled job is
 // null (dropping any stale block); an enabled job reuses the existing block —
@@ -469,8 +495,8 @@ function baseStatus(config: Config, existing: StatusFile | null): StatusFile {
     generatedAt: new Date().toISOString(),
     backups: !b?.enabled ? null : existing?.backups ?? {
       enabled: true,
-      schedule: { hour: clampHour(b.hour, 4), intervalDays: Math.max(1, Math.floor(b.intervalDays ?? 1)) },
-      retention: Math.max(1, Math.min(60, Math.floor(b.retention ?? 7))),
+      schedule: { hour: clampHour(b.hour, BACKUP_HOUR), intervalDays: clampDays(b.intervalDays) },
+      retention: clampRetention(b.retention),
       outputDir: b.outputDir ?? DEFAULT_BACKUP_DIR,
       worlds: b.worlds ?? ['*'],
       webhookConfigured: !!(b.webhookUrl || b.webhookUrlFile),
@@ -480,7 +506,7 @@ function baseStatus(config: Config, existing: StatusFile | null): StatusFile {
     },
     bloat: !bl?.enabled ? null : existing?.bloat ?? {
       enabled: true,
-      schedule: { hour: clampHour(bl.hour, 5), intervalDays: Math.max(1, Math.floor(bl.intervalDays ?? 1)) },
+      schedule: { hour: clampHour(bl.hour, BLOAT_HOUR), intervalDays: clampDays(bl.intervalDays) },
       dataDir: FOUNDRY_DATA,
       lastScanAt: null,
       totalBytes: 0,
@@ -501,12 +527,12 @@ async function runOnce(force: boolean): Promise<void> {
   const status = baseStatus(config, await loadStatus());
 
   let ran = false;
-  if (backups?.enabled && (force || isDue(state.backups.lastRunAt, clampHour(backups.hour, 4), Math.max(1, Math.floor(backups.intervalDays ?? 1)), now))) {
+  if (backups?.enabled && (force || isDue(state.backups.lastRunAt, clampHour(backups.hour, BACKUP_HOUR), clampDays(backups.intervalDays), now))) {
     try { await runBackup(backups, status); } catch (err) { log(`Backup run failed: ${err instanceof Error ? err.message : String(err)}`); }
     state.backups.lastRunAt = now;
     ran = true;
   }
-  if (bloat?.enabled && (force || isDue(state.bloat.lastRunAt, clampHour(bloat.hour, 5), Math.max(1, Math.floor(bloat.intervalDays ?? 1)), now))) {
+  if (bloat?.enabled && (force || isDue(state.bloat.lastRunAt, clampHour(bloat.hour, BLOAT_HOUR), clampDays(bloat.intervalDays), now))) {
     try { await runBloat(bloat, status); } catch (err) { log(`Bloat scan failed: ${err instanceof Error ? err.message : String(err)}`); }
     state.bloat.lastRunAt = now;
     ran = true;
@@ -536,8 +562,5 @@ if (require.main === module) {
   });
 }
 
-export {
-  isDue, rotate, archiveDir, duBytes, runBackup, runBloat, runOnce,
-  baseStatus, clampHour, resolveBackupWorlds, STATUS_PATH, STATE_PATH,
-};
+export { isDue, rotate, archiveDir, runOnce, baseStatus, resolveBackupWorlds, STATUS_PATH };
 export type { Config, StatusFile, BackupStatus, BloatStatus };

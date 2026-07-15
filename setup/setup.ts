@@ -2,8 +2,9 @@ import { ClassicLevel } from 'classic-level';
 import unzipper from 'unzipper';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
-import { mkdir, cp, readdir, stat, readFile, writeFile, rm } from 'fs/promises';
+import { mkdir, cp, readdir, stat, readFile, writeFile, rm, rename } from 'fs/promises';
 import { join } from 'path';
+import { DATA_DIR, CONFIG_PATH, pathExists, readConfigFile } from './common';
 import { hostname as osHostname } from 'os';
 import { randomBytes, pbkdf2Sync, createHash } from 'crypto';
 
@@ -248,8 +249,6 @@ const DEFAULT_SYSTEM_MANIFESTS: Record<string, string> = {
   '14': 'https://github.com/foundryvtt/dnd5e/releases/download/release-5.0.4/system.json',
 };
 
-const DATA_DIR = process.env.FOUNDRY_DATA ?? '/data';
-const CONFIG_PATH = process.env.QUICKSILVER_CONFIG ?? '/foundry-config.json';
 const DEV_MODULES_DIR = '/dev-modules';
 // Foundry install dir (felddy unzips the release here). Override if relocated.
 const FOUNDRY_APP_DIR = process.env.FOUNDRY_APP_DIR ?? '/home/node/resources/app';
@@ -334,14 +333,11 @@ async function main() {
   const defaultWorldId = (process.env.FOUNDRY_WORLD ?? 'world').trim();
 
   let config: Config;
-  try {
-    // If the host file doesn't exist, Docker bind-mounts a directory instead.
-    // Guard against that by checking it's actually a regular file.
-    const s = await stat(CONFIG_PATH).catch(() => null);
-    if (!s?.isFile()) throw new Error('not a file');
-    config = JSON.parse(await readFile(CONFIG_PATH, 'utf8')) as Config;
+  const fileConfig = await readConfigFile();
+  if (fileConfig) {
+    config = fileConfig as Config;
     result.configSource = 'file';
-  } catch {
+  } else {
     console.log(`[quicksilver] No config file at ${CONFIG_PATH}, using defaults`);
     result.configSource = 'defaults';
     config = {
@@ -438,7 +434,7 @@ async function main() {
     ...result.steps.modules.map(step => ({ name: 'module', step })),
     ...(result.steps.devModules ? [{ name: 'devModules', step: result.steps.devModules }] : []),
     ...result.steps.bundles.flatMap(b => [
-      { name: `bundle:${b.id ?? b.manifest}`, step: b as StepStatus },
+      { name: `bundle:${b.id ?? b.manifest}`, step: b },
       ...b.modules.map(step => ({ name: `bundle-module:${typeof step.id === 'string' ? step.id : (b.id ?? '?')}`, step })),
     ]),
     ...result.steps.worlds.flatMap(w => [
@@ -468,14 +464,20 @@ function bundleAuthHeaders(auth: BundleAuth | undefined, url: string): Record<st
   return undefined;
 }
 
+// Every outbound fetch goes through here so the bundleAuthHeaders same-origin
+// guard can't be forgotten at a new call site. Throws on a non-2xx response.
+async function fetchWithAuth(url: string, auth?: BundleAuth): Promise<Response> {
+  const headers = bundleAuthHeaders(auth, url);
+  const res = await fetch(url, headers ? { headers } : undefined);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res;
+}
+
 async function installPackage(manifestUrl: string, type: 'system' | 'module', step: StepStatus, auth?: BundleAuth): Promise<string | null> {
   console.log(`[quicksilver] Fetching ${type} manifest: ${manifestUrl}`);
   let manifest: ManifestJson;
   try {
-    const headers = bundleAuthHeaders(auth, manifestUrl);
-    const res = await fetch(manifestUrl, headers ? { headers } : undefined);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    manifest = (await res.json()) as ManifestJson;
+    manifest = (await (await fetchWithAuth(manifestUrl, auth)).json()) as ManifestJson;
   } catch (err) {
     console.error(`[quicksilver] Failed to fetch manifest ${manifestUrl}: ${err}`);
     step.status = 'failed';
@@ -488,6 +490,15 @@ async function installPackage(manifestUrl: string, type: 'system' | 'module', st
     console.error(`[quicksilver] Manifest missing id/name field: ${manifestUrl}`);
     step.status = 'failed';
     step.error = 'manifest missing id/name field';
+    return null;
+  }
+  // `id` becomes a path component under Data/ — reject anything that isn't a
+  // plain Foundry package id so a hostile manifest (e.g. from a bundle server)
+  // can't traverse outside it with `..` or path separators.
+  if (typeof id !== 'string' || !/^[A-Za-z0-9_.-]+$/.test(id) || id === '.' || id === '..') {
+    console.error(`[quicksilver] Manifest has an invalid package id: ${manifestUrl}`);
+    step.status = 'failed';
+    step.error = 'invalid package id';
     return null;
   }
   step.id = id;
@@ -511,7 +522,18 @@ async function installPackage(manifestUrl: string, type: 'system' | 'module', st
   }
 
   console.log(`[quicksilver] Downloading ${type} '${id}' from ${downloadUrl}`);
-  await downloadAndExtract(downloadUrl, targetDir, auth);
+  try {
+    await downloadAndExtract(downloadUrl, targetDir, auth);
+  } catch (err) {
+    // A failed system download stays fatal (its worlds can't be created), but a
+    // failed module download is recorded and skipped like every other module
+    // failure — a yanked release shouldn't keep the whole server from booting.
+    if (type === 'system') throw err;
+    console.error(`[quicksilver] Failed to download module '${id}': ${err}`);
+    step.status = 'failed';
+    step.error = `download failed: ${err instanceof Error ? err.message : String(err)}`;
+    return null;
+  }
   console.log(`[quicksilver] Installed ${type}: ${id} v${manifest.version ?? '?'}`);
   step.detail = 'installed';
   return manifest.version ?? null;
@@ -575,10 +597,7 @@ async function installBundle(bundle: BundleConfig, entry: BundleStepResult) {
   console.log(`[quicksilver] Fetching bundle manifest: ${manifestUrl}`);
   let manifest: BundleManifestJson;
   try {
-    const headers = bundleAuthHeaders(auth, manifestUrl);
-    const res = await fetch(manifestUrl, headers ? { headers } : undefined);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    manifest = (await res.json()) as BundleManifestJson;
+    manifest = (await (await fetchWithAuth(manifestUrl, auth)).json()) as BundleManifestJson;
   } catch (err) {
     console.error(`[quicksilver] Failed to fetch bundle manifest ${manifestUrl}: ${err}`);
     entry.status = 'failed';
@@ -593,15 +612,8 @@ async function installBundle(bundle: BundleConfig, entry: BundleStepResult) {
   for (const member of members) {
     const step: StepStatus = { status: 'pending', manifest: member.manifest };
     entry.modules.push(step);
-    try {
-      await installPackage(member.manifest, 'module', step, auth);
-    } catch (err) {
-      // installPackage throws only on a download/extract failure (a bad manifest
-      // is caught inside it). Record and move on so one bad member doesn't abort.
-      if (step.status === 'pending') step.status = 'failed';
-      if (!step.error) step.error = err instanceof Error ? err.message : String(err);
-    }
-    if (step.status === 'pending') step.status = 'ok';
+    // Swallow the rethrow so one bad member doesn't abort the bundle.
+    await recordStep(step, () => installPackage(member.manifest, 'module', step, auth)).catch(() => undefined);
   }
   entry.status = 'ok';
 }
@@ -888,17 +900,19 @@ async function downloadAndExtract(url: string, targetDir: string, auth?: BundleA
   await mkdir(tmpDir, { recursive: true });
 
   try {
-    const headers = bundleAuthHeaders(auth, url);
-    const res = await fetch(url, headers ? { headers } : undefined);
-    if (!res.ok) throw new Error(`Failed to download ${url}: HTTP ${res.status}`);
+    const res = await fetchWithAuth(url, auth).catch((err: unknown) => {
+      throw new Error(`Failed to download ${url}: ${err instanceof Error ? err.message : String(err)}`);
+    });
 
     const nodeStream = Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]);
     await pipeline(nodeStream, unzipper.Extract({ path: tmpDir }));
 
-    // Zip may extract to a subdirectory (e.g. dnd5e/) — find where manifest lives
+    // Zip may extract to a subdirectory (e.g. dnd5e/) — find where manifest lives.
+    // rename() is atomic (tmpDir is a sibling of targetDir), so an interrupted
+    // install never leaves a partial targetDir that later runs treat as present.
     const manifestDir = await findManifestDir(tmpDir);
     await mkdir(join(targetDir, '..'), { recursive: true });
-    await cp(manifestDir, targetDir, { recursive: true });
+    await rename(manifestDir, targetDir);
   } finally {
     await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -921,10 +935,6 @@ async function findManifestDir(dir: string): Promise<string> {
   throw new Error(`No module.json or system.json found in ${dir}`);
 }
 
-async function pathExists(p: string): Promise<boolean> {
-  return stat(p).then(() => true).catch(() => false);
-}
-
 if (require.main === module) {
   main().catch(async err => {
     console.error('[quicksilver] Setup failed:', err);
@@ -935,5 +945,5 @@ if (require.main === module) {
   });
 }
 
-export { main, installBundle, resolveBundleManifestUrl, resolveBundleToken, bundleAuthHeaders, result };
+export { main, resolveBundleManifestUrl, resolveBundleToken, bundleAuthHeaders };
 export type { Config, BundleConfig, BundleStepResult, SetupResult };
