@@ -16,19 +16,22 @@
 //   --force     run every enabled job now, ignoring the schedule (tests/manual)
 
 import { spawn } from 'child_process';
-import { mkdir, readdir, stat, readFile, writeFile, rm, rename } from 'fs/promises';
+import { createReadStream } from 'fs';
+import { mkdir, readdir, stat, readFile, writeFile, rm, rename, cp, statfs } from 'fs/promises';
 import { join } from 'path';
+import { createHash } from 'crypto';
 import { DATA_DIR, pathExists, readConfigFile } from './common';
 
 interface BackupConfig {
   enabled?: boolean;
   hour?: number;             // local hour 0-23 to run the daily job
   intervalDays?: number;     // run every N days (default 1)
-  retention?: number;        // archives kept per world (slot ring, default 7)
+  retention?: number;        // snapshots kept per world (slot ring, default 7)
   worlds?: string[];         // world ids, or ["*"]/omitted for all worlds
-  outputDir?: string;        // where archives land (mount a volume here)
-  includeFullData?: boolean; // also archive all of Data/ (heavy; default off)
-  compression?: 'gzip' | 'zstd' | 'none';
+  outputDir?: string;        // where snapshots land (mount a host volume here)
+  includeFullData?: boolean; // also back up all of Data/ (heavy; default off)
+  mode?: 'archive' | 'mirror'; // archive = tar file (default); mirror = rsync snapshot tree
+  compression?: 'gzip' | 'zstd' | 'none'; // archive mode only
   webhookUrl?: string;
   webhookUrlFile?: string;   // read the webhook URL from a file (docker secret)
 }
@@ -38,6 +41,11 @@ interface BloatConfig {
   hour?: number;
   intervalDays?: number;
   historyLength?: number;    // samples kept in the status file (default 90)
+  minFreePercent?: number;   // warn when the data volume's free space drops below this %
+  minFreeBytes?: number;     // …or below this many bytes free
+  duplicateScan?: boolean;   // scan for byte-identical uploaded files (default on)
+  duplicateMinBytes?: number; // ignore files smaller than this in the scan (default 64 KiB)
+  scanDirs?: string[];       // override the dirs scanned for duplicates
   webhookUrl?: string;
   webhookUrlFile?: string;
 }
@@ -125,6 +133,7 @@ interface ArchiveRun {
 interface BackupStatus {
   enabled: boolean;
   schedule: { hour: number; intervalDays: number };
+  mode: 'archive' | 'mirror';
   retention: number;
   outputDir: string;
   worlds: string[];
@@ -140,6 +149,21 @@ interface BackupStatus {
   history: { startedAt: string; status: string; totalBytes: number; archiveCount: number }[];
 }
 
+interface DiskUsage {
+  path: string;
+  totalBytes: number;
+  freeBytes: number;
+  usedBytes: number;
+  usedPercent: number;
+}
+
+interface DuplicateReport {
+  scanned: boolean;
+  groups: number;
+  wastedBytes: number;
+  top: { hash: string; sizeBytes: number; count: number; paths: string[] }[];
+}
+
 interface BloatStatus {
   enabled: boolean;
   schedule: { hour: number; intervalDays: number };
@@ -148,6 +172,9 @@ interface BloatStatus {
   totalBytes: number;
   directories: { path: string; bytes: number; deltaBytes: number }[];
   worlds: { id: string; bytes: number; deltaBytes: number }[];
+  disk: DiskUsage | null;
+  lowSpace: boolean;
+  duplicates: DuplicateReport | null;
   webhookConfigured: boolean;
   history: { scanAt: string; totalBytes: number; directories: Record<string, number> }[];
 }
@@ -222,11 +249,12 @@ function hasBinary(name: string): Promise<boolean> {
 // shell-parsed) and with BOTH exit codes observed — a `sh -c` pipeline reports
 // only zstd's, recording a truncated archive as ok when tar fails. Returns
 // tar's exit code (so 1 keeps its live-world-warning meaning), folded to >=2
-// when zstd fails.
+// when zstd fails. `-T0` lets zstd use every core, so it exploits host CPU the
+// container isn't otherwise using.
 function runTarZstd(parent: string, name: string, tmp: string): Promise<number> {
   return new Promise((resolve, reject) => {
     const tar = spawn('tar', ['-cf', '-', '-C', parent, name], { stdio: ['ignore', 'pipe', 'inherit'] });
-    const zstd = spawn('zstd', ['-q', '-o', tmp], { stdio: ['pipe', 'ignore', 'inherit'] });
+    const zstd = spawn('zstd', ['-q', '-T0', '-o', tmp], { stdio: ['pipe', 'ignore', 'inherit'] });
     tar.stdout.pipe(zstd.stdin);
     tar.on('error', reject);
     zstd.on('error', reject);
@@ -275,16 +303,45 @@ async function archiveDir(
   return { file, sizeBytes: size, warning: code === 1 ? 'some files changed while archiving (live world)' : null };
 }
 
-// Slot-ring retention: keep the newest N archives for each scope (a world id or
+// Mirror one directory into a fresh timestamped snapshot dir. rsync --link-dest
+// hardlinks files unchanged since the previous snapshot, so every snapshot is a
+// full browsable tree that only costs disk (and copy time) for what changed —
+// the incremental dump the DB and a live world both benefit from. rsync exit 24
+// ("some files vanished") is the mirror analogue of tar's exit 1: surfaced as a
+// warning, not a failure. Falls back to a full copy when rsync isn't installed.
+async function mirrorDir(
+  parent: string, name: string, dest: string, linkDest: string | null,
+): Promise<{ file: string; sizeBytes: number; warning: string | null }> {
+  let warning: string | null = null;
+  if (await hasBinary('rsync')) {
+    const args = ['-a', '--delete'];
+    if (linkDest) args.push(`--link-dest=${linkDest}`);
+    args.push(`${join(parent, name)}/`, `${dest}/`);
+    const code = await run('rsync', args);
+    if (code === 24) warning = 'some files vanished while mirroring (live world)';
+    else if (code !== 0) throw new Error(`rsync exited ${code} mirroring ${name}`);
+  } else {
+    log('rsync not found — falling back to a full copy (no incremental hardlinks)');
+    await cp(join(parent, name), dest, { recursive: true });
+  }
+  return { file: dest, sizeBytes: await duBytes(dest), warning };
+}
+
+const ARCHIVE_RE = /\.tar(\.gz|\.zst)?$/;
+const SNAPSHOT_RE = /\.\d{4}-\d{2}-\d{2}_[\d-]+Z$/; // <scope>.<stamp>, no extension
+
+// Slot-ring retention: keep the newest N snapshots for each scope (a world id or
 // "full-data"), deleting the rest. Real deletion is available host-side, so the
-// ring is just "newest N by name" — timestamped names sort chronologically.
-async function rotate(outputDir: string, scope: string, keep: number): Promise<string[]> {
+// ring is just "newest N by name" — timestamped names sort chronologically. The
+// pattern keeps archive files and mirror dirs from rotating each other away when
+// they share an outputDir.
+async function rotate(outputDir: string, scope: string, keep: number, pattern = ARCHIVE_RE): Promise<string[]> {
   const entries = (await readdir(outputDir).catch(() => [] as string[]))
-    .filter(f => f.startsWith(`${scope}.`) && /\.tar(\.gz|\.zst)?$/.test(f))
+    .filter(f => f.startsWith(`${scope}.`) && pattern.test(f))
     .sort();
   const survivors = entries.slice(Math.max(0, entries.length - keep));
   for (const stale of entries.slice(0, Math.max(0, entries.length - keep))) {
-    await rm(join(outputDir, stale), { force: true }).catch(() => undefined);
+    await rm(join(outputDir, stale), { recursive: true, force: true }).catch(() => undefined);
   }
   return survivors;
 }
@@ -296,15 +353,25 @@ async function resolveBackupWorlds(cfg: BackupConfig): Promise<string[]> {
   return entries.filter(e => e.isDirectory()).map(e => e.name);
 }
 
+// The most recent mirror snapshot for a scope, to hardlink the next one against.
+async function latestSnapshot(outputDir: string, scope: string): Promise<string | null> {
+  const dirs = (await readdir(outputDir).catch(() => [] as string[]))
+    .filter(f => f.startsWith(`${scope}.`) && SNAPSHOT_RE.test(f))
+    .sort();
+  return dirs.length ? join(outputDir, dirs[dirs.length - 1]) : null;
+}
+
 async function runBackup(cfg: BackupConfig, status: StatusFile): Promise<void> {
   const startedAt = new Date();
   const retention = clampRetention(cfg.retention);
+  const mode = cfg.mode === 'mirror' ? 'mirror' : 'archive';
   const compression = cfg.compression ?? 'gzip';
   const outputDir = cfg.outputDir ?? DEFAULT_BACKUP_DIR;
   const worlds = await resolveBackupWorlds(cfg);
   const webhookUrl = await resolveWebhookUrl(cfg);
+  const ringPattern = mode === 'mirror' ? SNAPSHOT_RE : ARCHIVE_RE;
 
-  log(`Running world backup (${worlds.length} world(s)) → ${outputDir}`);
+  log(`Running world backup (${mode}, ${worlds.length} world(s)) → ${outputDir}`);
   await mkdir(outputDir, { recursive: true });
 
   const runArchives: ArchiveRun[] = [];
@@ -319,9 +386,12 @@ async function runBackup(cfg: BackupConfig, status: StatusFile): Promise<void> {
       continue;
     }
     try {
-      const { file, sizeBytes, warning } = await archiveDir(parent, name, join(outputDir, `${scope}.${at}`), compression);
+      const dest = join(outputDir, `${scope}.${at}`);
+      const { file, sizeBytes, warning } = mode === 'mirror'
+        ? await mirrorDir(parent, name, dest, await latestSnapshot(outputDir, scope))
+        : await archiveDir(parent, name, dest, compression);
       runArchives.push({ world: scope, file: file.split('/').pop()!, sizeBytes, status: 'ok', warning });
-      log(`Archived '${scope}' → ${file.split('/').pop()} (${mb(sizeBytes)})${warning ? ' [' + warning + ']' : ''}`);
+      log(`Backed up '${scope}' → ${file.split('/').pop()} (${mb(sizeBytes)})${warning ? ' [' + warning + ']' : ''}`);
     } catch (err) {
       runArchives.push({ world: scope, file: '', sizeBytes: 0, status: 'failed', warning: err instanceof Error ? err.message : String(err) });
       log(`Backup of '${scope}' FAILED: ${err instanceof Error ? err.message : String(err)}`);
@@ -331,9 +401,12 @@ async function runBackup(cfg: BackupConfig, status: StatusFile): Promise<void> {
   const ringScopes = [...worlds, ...(cfg.includeFullData ? ['full-data'] : [])];
   const currentRing: BackupStatus['archives'] = [];
   for (const scope of ringScopes) {
-    for (const file of await rotate(outputDir, scope, retention)) {
-      const st = await stat(join(outputDir, file)).catch(() => null);
-      if (st) currentRing.push({ world: scope, file, sizeBytes: st.size, createdAt: st.mtime.toISOString() });
+    for (const file of await rotate(outputDir, scope, retention, ringPattern)) {
+      const full = join(outputDir, file);
+      const st = await stat(full).catch(() => null);
+      if (!st) continue;
+      const sizeBytes = mode === 'mirror' ? await duBytes(full) : st.size;
+      currentRing.push({ world: scope, file, sizeBytes, createdAt: st.mtime.toISOString() });
     }
   }
 
@@ -349,6 +422,7 @@ async function runBackup(cfg: BackupConfig, status: StatusFile): Promise<void> {
   status.backups = {
     enabled: true,
     schedule: { hour: clampHour(cfg.hour, BACKUP_HOUR), intervalDays: clampDays(cfg.intervalDays) },
+    mode,
     retention,
     outputDir,
     worlds,
@@ -369,7 +443,7 @@ async function runBackup(cfg: BackupConfig, status: StatusFile): Promise<void> {
       username: 'Quicksilver Backups',
       embeds: [{
         title: `World backup — ${runStatus.toUpperCase()}`,
-        description: `${runArchives.length} archive(s), ${mb(totalBytes)} total.`,
+        description: `${mode} · ${runArchives.length} snapshot(s), ${mb(totalBytes)} total.`,
         color: runStatus === 'ok' ? 0x2ecc71 : runStatus === 'partial' ? 0xe67e22 : 0xe74c3c,
         fields: runArchives.map(a => ({
           name: a.world,
@@ -400,6 +474,91 @@ function duBytes(path: string): Promise<number> {
   });
 }
 
+// Total/used/free bytes of the filesystem holding `path`. `bavail` is the space
+// available to an unprivileged user (below the root-reserve), which is the free
+// number that actually matters to the container. Returns null if statfs is
+// unavailable (added in Node 18.15; older felddy bases may predate it).
+async function diskUsage(path: string): Promise<DiskUsage | null> {
+  try {
+    const s = await statfs(path);
+    const totalBytes = s.blocks * s.bsize;
+    const freeBytes = s.bavail * s.bsize;
+    const usedBytes = totalBytes - freeBytes;
+    return { path, totalBytes, freeBytes, usedBytes, usedPercent: totalBytes ? Math.round((usedBytes / totalBytes) * 1000) / 10 : 0 };
+  } catch {
+    return null;
+  }
+}
+
+function hashFile(path: string): Promise<string | null> {
+  return new Promise(resolve => {
+    const h = createHash('sha256');
+    const s = createReadStream(path);
+    s.on('error', () => resolve(null));
+    s.on('data', d => h.update(d));
+    s.on('end', () => resolve(h.digest('hex')));
+  });
+}
+
+// Collect every file >= minBytes under `dir`, skipping LevelDB stores. A store
+// (a world's data/, its settings/users DBs) always holds a CURRENT file; its
+// contents are the database, not uploaded art, so descending into it is noise.
+async function collectFiles(dir: string, minBytes: number, out: { path: string; size: number }[]): Promise<void> {
+  let entries;
+  try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
+  if (entries.some(e => e.isFile() && e.name === 'CURRENT')) return;
+  for (const e of entries) {
+    const full = join(dir, e.name);
+    if (e.isDirectory()) await collectFiles(full, minBytes, out);
+    else if (e.isFile()) {
+      const st = await stat(full).catch(() => null);
+      if (st && st.size >= minBytes) out.push({ path: full, size: st.size });
+    }
+  }
+}
+
+// Byte-identical files across `roots` — the classic Foundry bloat of players
+// re-uploading the same token/map. Files are grouped by size first so only ones
+// that share a size (the only ones that can collide) are ever hashed; wasted
+// bytes count every copy past the first.
+async function findDuplicates(roots: string[], minBytes: number): Promise<Omit<DuplicateReport, 'scanned'>> {
+  const files: { path: string; size: number }[] = [];
+  for (const root of roots) await collectFiles(root, minBytes, files);
+
+  const bySize = new Map<number, { path: string; size: number }[]>();
+  for (const f of files) (bySize.get(f.size) ?? bySize.set(f.size, []).get(f.size)!).push(f);
+
+  const byHash = new Map<string, { size: number; paths: string[] }>();
+  for (const group of bySize.values()) {
+    if (group.length < 2) continue;
+    for (const f of group) {
+      const hash = await hashFile(f.path);
+      if (!hash) continue;
+      const g = byHash.get(hash) ?? { size: f.size, paths: [] };
+      g.paths.push(f.path);
+      byHash.set(hash, g);
+    }
+  }
+
+  let wastedBytes = 0;
+  const dupGroups: DuplicateReport['top'] = [];
+  for (const [hash, g] of byHash) {
+    if (g.paths.length < 2) continue;
+    wastedBytes += g.size * (g.paths.length - 1);
+    dupGroups.push({ hash, sizeBytes: g.size, count: g.paths.length, paths: g.paths.sort() });
+  }
+  dupGroups.sort((a, b) => b.sizeBytes * (b.count - 1) - a.sizeBytes * (a.count - 1));
+  return { groups: dupGroups.length, wastedBytes, top: dupGroups.slice(0, 20) };
+}
+
+// Where players upload art: every top-level Data/ dir except package-managed
+// code (systems/modules). LevelDB stores nested inside are skipped by the walk.
+async function duplicateScanRoots(): Promise<string[]> {
+  const skip = new Set(['systems', 'modules']);
+  const entries = await readdir(FOUNDRY_DATA, { withFileTypes: true }).catch(() => []);
+  return entries.filter(e => e.isDirectory() && !skip.has(e.name)).map(e => join(FOUNDRY_DATA, e.name));
+}
+
 async function runBloat(cfg: BloatConfig, status: StatusFile): Promise<void> {
   const historyLength = Math.max(1, Math.min(3650, Math.floor(cfg.historyLength ?? 90)));
   const webhookUrl = await resolveWebhookUrl(cfg);
@@ -426,6 +585,19 @@ async function runBloat(cfg: BloatConfig, status: StatusFile): Promise<void> {
   }
   worlds.sort((a, b) => b.bytes - a.bytes);
 
+  const disk = await diskUsage(DATA_DIR);
+  const lowSpace = !!disk && (
+    (cfg.minFreePercent !== undefined && 100 - disk.usedPercent < cfg.minFreePercent) ||
+    (cfg.minFreeBytes !== undefined && disk.freeBytes < cfg.minFreeBytes)
+  );
+
+  let duplicates: DuplicateReport | null = null;
+  if (cfg.duplicateScan !== false) {
+    const minBytes = Math.max(1, Math.floor(cfg.duplicateMinBytes ?? 64 * 1024));
+    const roots = cfg.scanDirs?.length ? cfg.scanDirs : await duplicateScanRoots();
+    duplicates = { scanned: true, ...(await findDuplicates(roots, minBytes)) };
+  }
+
   const totalBytes = directories.reduce((n, d) => n + d.bytes, 0);
   const scanAt = new Date().toISOString();
   const history = status.bloat?.history ?? [];
@@ -439,21 +611,30 @@ async function runBloat(cfg: BloatConfig, status: StatusFile): Promise<void> {
     totalBytes,
     directories,
     worlds,
+    disk,
+    lowSpace,
+    duplicates,
     webhookConfigured: !!webhookUrl,
     history: history.slice(0, historyLength),
   };
 
   const prevTotal = status.bloat.history[1]?.totalBytes;
   log(`Asset bloat: ${mb(totalBytes)} total${prevTotal !== undefined ? ` (${deltaMb(totalBytes - prevTotal)} since last scan)` : ''}`);
+  if (disk) log(`Disk: ${mb(disk.usedBytes)} used of ${mb(disk.totalBytes)} (${mb(disk.freeBytes)} free)${lowSpace ? ' — LOW SPACE' : ''}`);
+  if (duplicates && duplicates.groups > 0) log(`Duplicate uploads: ${duplicates.groups} group(s), ${mb(duplicates.wastedBytes)} wasted`);
 
   if (webhookUrl) {
+    const lines = [`Total Data/ size: **${mb(totalBytes)}**`];
+    if (prevTotal !== undefined) lines.push(`Change since last scan: **${deltaMb(totalBytes - prevTotal)}**`);
+    if (disk) lines.push(`Disk: **${mb(disk.freeBytes)} free** of ${mb(disk.totalBytes)} (${disk.usedPercent}% used)`);
+    if (duplicates && duplicates.groups > 0) lines.push(`Duplicate uploads: **${duplicates.groups} group(s), ${mb(duplicates.wastedBytes)} wasted**`);
+    if (lowSpace) lines.push('**Storage is running low — free up space or expand the volume.**');
     await postDiscord(webhookUrl, {
-      username: 'Quicksilver Bloat',
+      username: 'Quicksilver Storage',
       embeds: [{
-        title: 'Asset bloat report',
-        description: `Total Data/ size: **${mb(totalBytes)}**` +
-          (prevTotal !== undefined ? `\nChange since last scan: **${deltaMb(totalBytes - prevTotal)}**` : ''),
-        color: 0x3498db,
+        title: lowSpace ? 'Storage report — LOW SPACE' : 'Storage report',
+        description: lines.join('\n'),
+        color: lowSpace ? 0xe74c3c : 0x3498db,
         fields: directories.filter(d => d.bytes > 0).slice(0, 12).map(d => ({
           name: d.path,
           value: `${mb(d.bytes)} (${deltaMb(d.deltaBytes)})`,
@@ -496,6 +677,7 @@ function baseStatus(config: Config, existing: StatusFile | null): StatusFile {
     backups: !b?.enabled ? null : existing?.backups ?? {
       enabled: true,
       schedule: { hour: clampHour(b.hour, BACKUP_HOUR), intervalDays: clampDays(b.intervalDays) },
+      mode: b.mode === 'mirror' ? 'mirror' : 'archive',
       retention: clampRetention(b.retention),
       outputDir: b.outputDir ?? DEFAULT_BACKUP_DIR,
       worlds: b.worlds ?? ['*'],
@@ -512,6 +694,9 @@ function baseStatus(config: Config, existing: StatusFile | null): StatusFile {
       totalBytes: 0,
       directories: [],
       worlds: [],
+      disk: null,
+      lowSpace: false,
+      duplicates: null,
       webhookConfigured: !!(bl.webhookUrl || bl.webhookUrlFile),
       history: [],
     },
@@ -562,5 +747,5 @@ if (require.main === module) {
   });
 }
 
-export { isDue, rotate, archiveDir, runOnce, baseStatus, resolveBackupWorlds, STATUS_PATH };
+export { isDue, rotate, archiveDir, mirrorDir, runOnce, baseStatus, resolveBackupWorlds, diskUsage, findDuplicates, STATUS_PATH };
 export type { Config, StatusFile, BackupStatus, BloatStatus };
