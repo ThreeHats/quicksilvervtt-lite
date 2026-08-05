@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+- **Archive failures no longer downgraded to warnings on busybox bases** — a `tar` exit code of 1 is the benign "files changed while archiving" case only on GNU tar; the Alpine v11/v12 bases ship busybox `tar`, which returns 1 for genuine errors, so a broken archive there is now recorded as a failure instead of an ok-with-warning.
+
 ## [0.4.0] - 2026-08-05
 
 ### Added

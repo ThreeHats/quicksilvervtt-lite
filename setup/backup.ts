@@ -243,6 +243,21 @@ function hasBinary(name: string): Promise<boolean> {
   return run('sh', ['-c', `command -v ${name} >/dev/null 2>&1`]).then(c => c === 0).catch(() => false);
 }
 
+// Whether the system `tar` is GNU tar, probed once via `tar --version`. Only GNU
+// tar gives exit 1 its benign "files changed while reading" meaning; busybox tar
+// (the Alpine v11/v12 bases) reuses exit 1 for genuine errors. Memoized because
+// archiveDir may ask per archive. Defaults to false (fail-closed) on any error.
+let gnuTarProbe: Promise<boolean> | undefined;
+function isGnuTar(): Promise<boolean> {
+  return gnuTarProbe ??= new Promise(resolve => {
+    const child = spawn('tar', ['--version'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let out = '';
+    child.stdout.on('data', d => { out += d; });
+    child.on('error', () => resolve(false));
+    child.on('close', () => resolve(/GNU tar/.test(out)));
+  });
+}
+
 // tar piped into zstd, spawned without a shell (world ids/paths are never
 // shell-parsed) and with BOTH exit codes observed — a `sh -c` pipeline reports
 // only zstd's, recording a truncated archive as ok when tar fails. Returns
@@ -270,10 +285,11 @@ function stamp(): string {
   return new Date().toISOString().replace(/[:.]/g, '-').replace('T', '_');
 }
 
-// Archives one directory. tar exit 1 means "files changed while reading" — on a
-// live world the LevelDB files can shift mid-archive, so it's surfaced as a
-// warning, not a failure (a byte-consistent backup needs the world stopped;
-// see README). Any higher exit code is a real failure.
+// Archives one directory. On GNU tar, exit 1 means "files changed while reading"
+// — on a live world the LevelDB files can shift mid-archive, so it's surfaced as
+// a warning, not a failure (a byte-consistent backup needs the world stopped;
+// see README). busybox tar (the Alpine v11/v12 bases) reuses exit 1 for genuine
+// errors, so there — and for any exit >= 2 — it's a real failure.
 async function archiveDir(
   parent: string, name: string, destBase: string, compression: 'gzip' | 'zstd' | 'none',
 ): Promise<{ file: string; sizeBytes: number; warning: string | null }> {
@@ -291,13 +307,16 @@ async function archiveDir(
     code = await run('tar', [flags, tmp, '-C', parent, name]);
   }
 
-  if (code >= 2) {
+  // Exit 1 is only benign on GNU tar; on busybox it's a genuine error, so probe
+  // before deciding whether it's a live-world warning or a failure.
+  if (code >= 2 || (code === 1 && !await isGnuTar())) {
     await rm(tmp, { force: true }).catch(() => undefined);
     throw new Error(`tar exited ${code} archiving ${name}`);
   }
   await rm(file, { force: true }).catch(() => undefined);
   await rename(tmp, file);
   const size = (await stat(file)).size;
+  // Reaching here with code === 1 means GNU tar's benign "files changed" case.
   return { file, sizeBytes: size, warning: code === 1 ? 'some files changed while archiving (live world)' : null };
 }
 

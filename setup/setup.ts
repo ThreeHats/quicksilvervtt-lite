@@ -196,22 +196,9 @@ interface SetupResult {
   };
 }
 
-const result: SetupResult = {
-  version: 2,
-  startedAt: new Date().toISOString(),
-  finishedAt: null,
-  foundryVersion: null,
-  configSource: null,
-  worldId: null,
-  worldIds: [],
-  success: false,
-  error: null,
-  steps: { eula: null, systems: [], system: null, modules: [], devModules: null, bundles: [], worlds: [], world: null, settings: null, users: null },
-};
-
 const RESULT_FILENAME = '.quicksilver-setup-result.json';
 
-async function writeResultFile() {
+async function writeResultFile(result: SetupResult) {
   result.finishedAt = new Date().toISOString();
   const path = join(DATA_DIR, RESULT_FILENAME);
   try {
@@ -320,136 +307,158 @@ async function signLicense(step: StepStatus) {
 }
 
 async function main() {
-  const version = await detectFoundryVersion();
-  result.foundryVersion = version.full;
-  console.log(`[quicksilver] Setting up Foundry data at ${DATA_DIR} (Foundry v${version.full})`);
+  const result: SetupResult = {
+    version: 2,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    foundryVersion: null,
+    configSource: null,
+    worldId: null,
+    worldIds: [],
+    success: false,
+    error: null,
+    steps: { eula: null, systems: [], system: null, modules: [], devModules: null, bundles: [], worlds: [], world: null, settings: null, users: null },
+  };
 
-  result.steps.eula = { status: 'pending' };
-  await recordStep(result.steps.eula, () => signLicense(result.steps.eula!));
+  try {
+    const version = await detectFoundryVersion();
+    result.foundryVersion = version.full;
+    console.log(`[quicksilver] Setting up Foundry data at ${DATA_DIR} (Foundry v${version.full})`);
 
-  // FOUNDRY_WORLD env var (set by the compose file) is used as fallback world id
-  // so the default world matches what felddy will try to auto-launch.
-  const defaultWorldId = (process.env.FOUNDRY_WORLD ?? 'world').trim();
+    result.steps.eula = { status: 'pending' };
+    await recordStep(result.steps.eula, () => signLicense(result.steps.eula!));
 
-  let config: Config;
-  const fileConfig = await readConfigFile();
-  if (fileConfig) {
-    config = fileConfig as Config;
-    result.configSource = 'file';
-  } else {
-    console.log(`[quicksilver] No config file at ${CONFIG_PATH}, using defaults`);
-    result.configSource = 'defaults';
-    config = {
-      world: { id: defaultWorldId, title: 'My World', system: 'dnd5e' },
-      system: { manifest: DEFAULT_SYSTEM_MANIFESTS[version.major] ?? DEFAULT_SYSTEM_MANIFESTS['13'] },
-      settings: { 'core.nue.shownTips': true },
-    };
-  }
-  const worlds = resolveWorlds(config);
-  result.worldIds = worlds.map(w => w.id);
-  result.worldId = worlds[0].id;
+    // FOUNDRY_WORLD env var (set by the compose file) is used as fallback world id
+    // so the default world matches what felddy will try to auto-launch.
+    const defaultWorldId = (process.env.FOUNDRY_WORLD ?? 'world').trim();
 
-  // Systems are installed instance-wide (Data/systems is shared by every
-  // world). Installed versions are tracked by system id so each world.json
-  // can record the version of ITS system.
-  const systemConfigs = [
-    ...(config.system?.manifest ? [config.system] : []),
-    ...(config.systems ?? []),
-  ];
-  const systemVersions: Record<string, string> = {};
-  for (const sys of systemConfigs) {
-    const step: StepStatus = { status: 'pending', manifest: sys.manifest };
-    result.steps.systems.push(step);
-    const installedVersion = await recordStep(step, () => installPackage(sys.manifest, 'system', step));
-    if (typeof step.id === 'string' && installedVersion) systemVersions[step.id] = installedVersion;
-  }
-  result.steps.system = result.steps.systems[0] ?? null;
-
-  for (const mod of config.modules ?? []) {
-    const step: StepStatus = { status: 'pending', manifest: mod.manifest };
-    result.steps.modules.push(step);
-    await recordStep(step, () => installPackage(mod.manifest, 'module', step));
-  }
-
-  result.steps.devModules = { status: 'pending' };
-  await recordStep(result.steps.devModules, () => installDevModules(result.steps.devModules!));
-
-  // Bundles after modules so explicitly-listed modules win the dedupe (a member
-  // whose Data/modules/<id> dir already exists is skipped by installPackage), and
-  // before worlds so world creation still runs last.
-  for (const bundle of config.bundles ?? []) {
-    const entry: BundleStepResult = { status: 'pending', id: bundle.id ?? null, server: null, manifest: null, modules: [] };
-    result.steps.bundles.push(entry);
-    await installBundle(bundle, entry);
-  }
-
-  // When exactly one system is configured, worlds fall back to its version
-  // even if the ids don't line up — the pre-multi-world behavior.
-  const soleSystemVersion = systemConfigs.length === 1 ? Object.values(systemVersions)[0] : undefined;
-
-  for (const world of worlds) {
-    const worldSteps: WorldStepResult = {
-      id: world.id,
-      world: { status: 'pending' },
-      settings: null,
-      users: null,
-    };
-    result.steps.worlds.push(worldSteps);
-
-    const systemVersion = systemVersions[world.system] ?? soleSystemVersion ?? '0';
-    const created = await recordStep(worldSteps.world, () => createWorld(world, systemVersion, version));
-    worldSteps.world.action = created ? 'created' : 'updated';
-
-    // Users and settings are upserted on every run — on a fresh world this
-    // seeds them, on an existing world it applies config changes (new entries
-    // added, changed values updated, everything else left untouched), so
-    // re-provisioning an already-created world converges on the config
-    // instead of being skipped.
-    if (world.users && world.users.length > 0) {
-      const step: StepStatus = { status: 'pending' };
-      worldSteps.users = step;
-      await recordStep(step, () => upsertUsers(world.id, world.users!, step));
+    let config: Config;
+    const fileConfig = await readConfigFile();
+    if (fileConfig) {
+      config = fileConfig as Config;
+      result.configSource = 'file';
+    } else {
+      console.log(`[quicksilver] No config file at ${CONFIG_PATH}, using defaults`);
+      result.configSource = 'defaults';
+      config = {
+        world: { id: defaultWorldId, title: 'My World', system: 'dnd5e' },
+        system: { manifest: DEFAULT_SYSTEM_MANIFESTS[version.major] ?? DEFAULT_SYSTEM_MANIFESTS['13'] },
+        settings: { 'core.nue.shownTips': true },
+      };
     }
-    if (world.settings && Object.keys(world.settings).length > 0) {
-      const step: StepStatus = { status: 'pending' };
-      worldSteps.settings = step;
-      await recordStep(step, () => upsertSettings(world.id, world.settings!, step));
+    const worlds = resolveWorlds(config);
+    result.worldIds = worlds.map(w => w.id);
+    result.worldId = worlds[0].id;
+
+    // Systems are installed instance-wide (Data/systems is shared by every
+    // world). Installed versions are tracked by system id so each world.json
+    // can record the version of ITS system.
+    const systemConfigs = [
+      ...(config.system?.manifest ? [config.system] : []),
+      ...(config.systems ?? []),
+    ];
+    const systemVersions: Record<string, string> = {};
+    for (const sys of systemConfigs) {
+      const step: StepStatus = { status: 'pending', manifest: sys.manifest };
+      result.steps.systems.push(step);
+      const installedVersion = await recordStep(step, () => installPackage(sys.manifest, 'system', step));
+      if (typeof step.id === 'string' && installedVersion) systemVersions[step.id] = installedVersion;
     }
+    result.steps.system = result.steps.systems[0] ?? null;
+
+    for (const mod of config.modules ?? []) {
+      const step: StepStatus = { status: 'pending', manifest: mod.manifest };
+      result.steps.modules.push(step);
+      await recordStep(step, () => installPackage(mod.manifest, 'module', step));
+    }
+
+    result.steps.devModules = { status: 'pending' };
+    await recordStep(result.steps.devModules, () => installDevModules(result.steps.devModules!));
+
+    // Bundles after modules so explicitly-listed modules win the dedupe (a member
+    // whose Data/modules/<id> dir already exists is skipped by installPackage), and
+    // before worlds so world creation still runs last.
+    for (const bundle of config.bundles ?? []) {
+      const entry: BundleStepResult = { status: 'pending', id: bundle.id ?? null, server: null, manifest: null, modules: [] };
+      result.steps.bundles.push(entry);
+      await installBundle(bundle, entry);
+    }
+
+    // When exactly one system is configured, worlds fall back to its version
+    // even if the ids don't line up — the pre-multi-world behavior.
+    const soleSystemVersion = systemConfigs.length === 1 ? Object.values(systemVersions)[0] : undefined;
+
+    for (const world of worlds) {
+      const worldSteps: WorldStepResult = {
+        id: world.id,
+        world: { status: 'pending' },
+        settings: null,
+        users: null,
+      };
+      result.steps.worlds.push(worldSteps);
+
+      const systemVersion = systemVersions[world.system] ?? soleSystemVersion ?? '0';
+      const created = await recordStep(worldSteps.world, () => createWorld(world, systemVersion, version));
+      worldSteps.world.action = created ? 'created' : 'updated';
+
+      // Users and settings are upserted on every run — on a fresh world this
+      // seeds them, on an existing world it applies config changes (new entries
+      // added, changed values updated, everything else left untouched), so
+      // re-provisioning an already-created world converges on the config
+      // instead of being skipped.
+      if (world.users && world.users.length > 0) {
+        const step: StepStatus = { status: 'pending' };
+        worldSteps.users = step;
+        await recordStep(step, () => upsertUsers(world.id, world.users!, step));
+      }
+      if (world.settings && Object.keys(world.settings).length > 0) {
+        const step: StepStatus = { status: 'pending' };
+        worldSteps.settings = step;
+        await recordStep(step, () => upsertSettings(world.id, world.settings!, step));
+      }
+    }
+
+    // v1 compat mirrors: first world's steps under the old flat keys.
+    result.steps.world = result.steps.worlds[0]?.world ?? null;
+    result.steps.settings = result.steps.worlds[0]?.settings ?? null;
+    result.steps.users = result.steps.worlds[0]?.users ?? null;
+
+    // Overall success means every recorded step succeeded — non-fatal step
+    // failures (e.g. an unreachable module manifest) don't abort setup, but an
+    // orchestrator verifying provisioning must still be able to see them.
+    // Enumerated explicitly (not Object.entries) so the v1 compat mirrors
+    // (system/world/settings/users) aren't double-counted.
+    const flatSteps: Array<{ name: string; step: StepStatus }> = [
+      ...(result.steps.eula ? [{ name: 'eula', step: result.steps.eula }] : []),
+      ...result.steps.systems.map(step => ({ name: 'system', step })),
+      ...result.steps.modules.map(step => ({ name: 'module', step })),
+      ...(result.steps.devModules ? [{ name: 'devModules', step: result.steps.devModules }] : []),
+      ...result.steps.bundles.flatMap(b => [
+        { name: `bundle:${b.id ?? b.manifest}`, step: b },
+        ...b.modules.map(step => ({ name: `bundle-module:${typeof step.id === 'string' ? step.id : (b.id ?? '?')}`, step })),
+      ]),
+      ...result.steps.worlds.flatMap(w => [
+        { name: `world:${w.id}`, step: w.world },
+        ...(w.settings ? [{ name: `settings:${w.id}`, step: w.settings }] : []),
+        ...(w.users ? [{ name: `users:${w.id}`, step: w.users }] : []),
+      ]),
+    ];
+    const failed = flatSteps.filter(({ step }) => step.status === 'failed');
+    result.success = failed.length === 0;
+    if (!result.success) {
+      result.error = `step(s) failed: ${failed.map(f => f.name).join(', ')}`;
+    }
+    await writeResultFile(result);
+
+    console.log('[quicksilver] Setup complete');
+    return result;
+  } catch (err) {
+    console.error('[quicksilver] Setup failed:', err);
+    result.success = false;
+    if (!result.error) result.error = err instanceof Error ? err.message : String(err);
+    await writeResultFile(result);
+    throw err;
   }
-
-  // v1 compat mirrors: first world's steps under the old flat keys.
-  result.steps.world = result.steps.worlds[0]?.world ?? null;
-  result.steps.settings = result.steps.worlds[0]?.settings ?? null;
-  result.steps.users = result.steps.worlds[0]?.users ?? null;
-
-  // Overall success means every recorded step succeeded — non-fatal step
-  // failures (e.g. an unreachable module manifest) don't abort setup, but an
-  // orchestrator verifying provisioning must still be able to see them.
-  // Enumerated explicitly (not Object.entries) so the v1 compat mirrors
-  // (system/world/settings/users) aren't double-counted.
-  const flatSteps: Array<{ name: string; step: StepStatus }> = [
-    ...(result.steps.eula ? [{ name: 'eula', step: result.steps.eula }] : []),
-    ...result.steps.systems.map(step => ({ name: 'system', step })),
-    ...result.steps.modules.map(step => ({ name: 'module', step })),
-    ...(result.steps.devModules ? [{ name: 'devModules', step: result.steps.devModules }] : []),
-    ...result.steps.bundles.flatMap(b => [
-      { name: `bundle:${b.id ?? b.manifest}`, step: b },
-      ...b.modules.map(step => ({ name: `bundle-module:${typeof step.id === 'string' ? step.id : (b.id ?? '?')}`, step })),
-    ]),
-    ...result.steps.worlds.flatMap(w => [
-      { name: `world:${w.id}`, step: w.world },
-      ...(w.settings ? [{ name: `settings:${w.id}`, step: w.settings }] : []),
-      ...(w.users ? [{ name: `users:${w.id}`, step: w.users }] : []),
-    ]),
-  ];
-  const failed = flatSteps.filter(({ step }) => step.status === 'failed');
-  result.success = failed.length === 0;
-  if (!result.success) {
-    result.error = `step(s) failed: ${failed.map(f => f.name).join(', ')}`;
-  }
-  await writeResultFile();
-
-  console.log('[quicksilver] Setup complete');
 }
 
 // Authorization header for a bundle-gated fetch, but only when `url` is on the
@@ -935,13 +944,7 @@ async function findManifestDir(dir: string): Promise<string> {
 }
 
 if (require.main === module) {
-  main().catch(async err => {
-    console.error('[quicksilver] Setup failed:', err);
-    result.success = false;
-    if (!result.error) result.error = err instanceof Error ? err.message : String(err);
-    await writeResultFile();
-    process.exit(1);
-  });
+  main().catch(() => process.exit(1));
 }
 
 export { main, resolveBundleManifestUrl, resolveBundleToken, bundleAuthHeaders };
