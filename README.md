@@ -168,6 +168,7 @@ Bundles are installed **after** `modules`/dev modules and before world creation,
 | `FOUNDRY_PASSWORD` | Foundry account password | — |
 | `FOUNDRY_LICENSE_KEY` | 24-char license key; set directly to auto-sign the EULA without login credentials | — |
 | `FOUNDRY_RELEASE_URL` | felddy's presigned/timed download URL (alternative to login for the Foundry download) | — |
+| `CONTAINER_CACHE` | Persisted path for the cached Foundry release zip — enables offline boot (see below) | felddy default (disabled unless set) |
 | `FOUNDRY_ADMIN_KEY` | Admin password for this instance | — |
 | `FOUNDRY_WORLD` | World ID to auto-launch | `my-world` |
 | `FOUNDRY_VERSION` | Full Foundry version (e.g. `13.351`) | `13.351` |
@@ -176,6 +177,12 @@ Bundles are installed **after** `modules`/dev modules and before world creation,
 | `FOUNDRY_DATA` | Foundry data directory | `/data` |
 
 All other `FOUNDRY_*` variables are passed through to felddy/foundryvtt.
+
+#### Release cache and offline boot
+
+Set `CONTAINER_CACHE` to a persisted path (a host bind-mount or named volume) to keep the downloaded Foundry release zip across container recreations. felddy resolves the download URL from foundryvtt.com *before* consulting the cache, so a warm cache alone still contacts the release endpoint — which rate-limits (HTTP 429) when several containers start at once. This image closes that gap: on a cache hit the entrypoint hands felddy a `file://` URL for the cached zip, so no release call is made. Pair `CONTAINER_CACHE` with `FOUNDRY_LICENSE_KEY` (or an already-signed `Config/license.json` on the data volume) and the entrypoint drops the account credentials too, so a warmed container boots with **no network calls at all**.
+
+Several Foundry majors can share one cache path: the cache is split into a per-version subdirectory (`<CONTAINER_CACHE>/<FOUNDRY_VERSION>/`) automatically, so v12/v13/v14 containers — each running as a different uid — never collide over cache ownership. The first boot of each version downloads once (with credentials or a presigned URL); every boot after is served from the cache.
 
 #### Docker secrets (`*_FILE` variants)
 

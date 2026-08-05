@@ -55,4 +55,49 @@ for var_name in \
   file_env "${var_name}"
 done
 
+# Offline-capable, concurrency-safe release caching.
+#
+# felddy resolves the download URL from foundryvtt.com *before* consulting the
+# cache, so a warm cache alone still trips the release endpoint's rate limit
+# when several containers boot at once. felddy does honour FOUNDRY_RELEASE_URL
+# (and then skips the fetch), and it applies a real FOUNDRY_LICENSE_KEY locally
+# with no network call — so a cached zip plus a license key can boot fully
+# offline. felddy also writes CACHEDIR.TAG (and, on v14, backoff_state.json) at
+# the cache root; when per-version containers running as different uids share
+# one cache directory those writes collide, so each version gets its own subdir.
+quicksilver_release_cache() {
+  # Respect felddy's cache switch: empty means "disabled", unset means "default".
+  [ -n "${CONTAINER_CACHE:-}" ] || return 0
+  [ -n "${FOUNDRY_VERSION:-}" ] || return 0
+
+  case "${CONTAINER_CACHE}" in
+    */"${FOUNDRY_VERSION}") ;;
+    *) CONTAINER_CACHE="${CONTAINER_CACHE%/}/${FOUNDRY_VERSION}" ;;
+  esac
+  export CONTAINER_CACHE
+  mkdir -p "${CONTAINER_CACHE}" 2>/dev/null || true
+
+  zip="${CONTAINER_CACHE}/foundryvtt-${FOUNDRY_VERSION}.zip"
+
+  # Warm cache: hand felddy a file:// URL so it never calls the release endpoint.
+  if [ -z "${FOUNDRY_RELEASE_URL:-}" ] && [ -s "${zip}" ]; then
+    export FOUNDRY_RELEASE_URL="file://${zip}"
+    echo "[quicksilver] Cached release present; booting offline from ${zip}"
+  fi
+
+  # With the release offline and a license that needs no network (a real key, or
+  # one already signed on the data volume), drop the account credentials so
+  # felddy skips the login endpoint too — a fully network-free boot.
+  [ -n "${FOUNDRY_RELEASE_URL:-}" ] || return 0
+  license_key="${FOUNDRY_LICENSE_KEY:-}"
+  if [ "${#license_key}" -ge 24 ] || [ -f "${FOUNDRY_DATA:-/data}/Config/license.json" ]; then
+    if [ -n "${FOUNDRY_USERNAME:-}" ] || [ -n "${FOUNDRY_PASSWORD:-}" ]; then
+      unset FOUNDRY_USERNAME FOUNDRY_PASSWORD
+      echo "[quicksilver] License available offline; skipping foundryvtt.com login"
+    fi
+  fi
+}
+
+quicksilver_release_cache
+
 exec ./entrypoint.sh "$@"
