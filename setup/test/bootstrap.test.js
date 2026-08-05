@@ -7,48 +7,11 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
 const { mkdtemp, mkdir, writeFile, readFile, rm, stat } = require('node:fs/promises');
 const { join } = require('node:path');
-const zlib = require('node:zlib');
 const os = require('node:os');
 const { ClassicLevel } = require('classic-level');
+const { makeZip } = require('./zip');
 
 let ROOT, DATA, IMPORT, boot, setup;
-
-function crc32(buf) {
-  let crc = ~0;
-  for (let i = 0; i < buf.length; i++) {
-    crc ^= buf[i];
-    for (let j = 0; j < 8; j++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
-  }
-  return (~crc) >>> 0;
-}
-
-function makeZip(files) {
-  const local = [], central = [];
-  let offset = 0;
-  for (const f of files) {
-    const name = Buffer.from(f.name);
-    const data = Buffer.from(f.data);
-    const comp = zlib.deflateRawSync(data);
-    const crc = crc32(data);
-    const lh = Buffer.alloc(30);
-    lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(8, 8);
-    lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(comp.length, 18); lh.writeUInt32LE(data.length, 22);
-    lh.writeUInt16LE(name.length, 26);
-    local.push(lh, name, comp);
-    const cd = Buffer.alloc(46);
-    cd.writeUInt32LE(0x02014b50, 0); cd.writeUInt16LE(20, 4); cd.writeUInt16LE(20, 6); cd.writeUInt16LE(8, 10);
-    cd.writeUInt32LE(crc, 16); cd.writeUInt32LE(comp.length, 20); cd.writeUInt32LE(data.length, 24);
-    cd.writeUInt16LE(name.length, 28); cd.writeUInt32LE(offset, 42);
-    central.push(cd, name);
-    offset += lh.length + name.length + comp.length;
-  }
-  const centralBuf = Buffer.concat(central);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(files.length, 8); eocd.writeUInt16LE(files.length, 10);
-  eocd.writeUInt32LE(centralBuf.length, 12); eocd.writeUInt32LE(offset, 16);
-  return Buffer.concat([...local, centralBuf, eocd]);
-}
 
 const worldJson = (id, system) => JSON.stringify({ id, title: id.toUpperCase(), system });
 
@@ -93,9 +56,12 @@ test('imports directory and zip sources; never overwrites an existing world', as
   assert.equal(await readFile(join(DATA, 'Data', 'worlds', 'existing', 'world.json'), 'utf8'), 'ORIGINAL');
 });
 
-test('a second run re-imports nothing', async () => {
+test('a second run re-imports nothing, even after a placed world is deleted (state dedup)', async () => {
+  await rm(join(DATA, 'Data', 'worlds', 'w1'), { recursive: true, force: true });
   const r = await boot.importSources();
   assert.equal(r.worlds.length, 0);
+  // Not re-created: skipped by the recorded source fingerprint, not the world-exists guard.
+  await assert.rejects(stat(join(DATA, 'Data', 'worlds', 'w1')));
 });
 
 test('configFromImport derives worlds, the dnd5e system, and a joinable GM', () => {

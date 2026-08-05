@@ -8,53 +8,10 @@ const assert = require('node:assert/strict');
 const { mkdtemp, mkdir, writeFile, readFile, stat, rm } = require('node:fs/promises');
 const { join } = require('node:path');
 const http = require('node:http');
-const zlib = require('node:zlib');
 const os = require('node:os');
+const { makeDataDescriptorZip } = require('./zip');
 
 let ROOT, DATA, CONFIG, APP_DIR, setup, server, base;
-
-function crc32(buf) {
-  let crc = ~0;
-  for (let i = 0; i < buf.length; i++) {
-    crc ^= buf[i];
-    for (let j = 0; j < 8; j++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
-  }
-  return (~crc) >>> 0;
-}
-
-// Data-descriptor zip: local headers zero the size/CRC; real values trail each entry.
-function makeDataDescriptorZip(files) {
-  const local = [], central = [];
-  let offset = 0;
-  for (const f of files) {
-    const name = Buffer.from(f.name);
-    const comp = zlib.deflateRawSync(f.data);
-    const crc = crc32(f.data);
-
-    const lh = Buffer.alloc(30);
-    lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4);
-    lh.writeUInt16LE(0x0008, 6); lh.writeUInt16LE(8, 8);       // flags bit 3; deflate
-    lh.writeUInt16LE(name.length, 26);                         // crc/sizes left zero
-    const dd = Buffer.alloc(16);
-    dd.writeUInt32LE(0x08074b50, 0); dd.writeUInt32LE(crc, 4);
-    dd.writeUInt32LE(comp.length, 8); dd.writeUInt32LE(f.data.length, 12);
-    local.push(lh, name, comp, dd);
-
-    const cd = Buffer.alloc(46);
-    cd.writeUInt32LE(0x02014b50, 0); cd.writeUInt16LE(20, 4); cd.writeUInt16LE(20, 6);
-    cd.writeUInt16LE(0x0008, 8); cd.writeUInt16LE(8, 10);
-    cd.writeUInt32LE(crc, 16); cd.writeUInt32LE(comp.length, 20); cd.writeUInt32LE(f.data.length, 24);
-    cd.writeUInt16LE(name.length, 28); cd.writeUInt32LE(offset, 42);
-    central.push(cd, name);
-    offset += lh.length + name.length + comp.length + dd.length;
-  }
-  const centralBuf = Buffer.concat(central);
-  const eocd = Buffer.alloc(22);
-  eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(files.length, 8); eocd.writeUInt16LE(files.length, 10);
-  eocd.writeUInt32LE(centralBuf.length, 12); eocd.writeUInt32LE(offset, 16);
-  return Buffer.concat([...local, centralBuf, eocd]);
-}
 
 const MODULE_FILES = [
   { name: 'module.json', data: Buffer.from(JSON.stringify({ id: 'ddmod', title: 'DD Module', version: '1.0.0' })) },

@@ -220,7 +220,7 @@ Any directory under `/dev-modules/` is automatically copied into the Foundry mod
 
 ### Importing an existing world
 
-Mount an existing world read-only at `/import` and it's placed into the data dir on first boot — a The Forge world export (`.zip`), any Foundry world directory or a zip of one, or a data tree containing `worlds/<id>/`:
+Mount an existing world read-only at `/import` and it's placed into the data dir on first boot — a world export from The Forge (`.zip`), any Foundry world directory or a zip of one, or a data tree containing `worlds/<id>/`:
 
 ```yaml
 volumes:

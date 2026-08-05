@@ -1,6 +1,6 @@
 // Import an existing Foundry setup so a user can switch to quicksilvervtt-lite
-// with no manual steps. Sources are mounted read-only at /import (a zip, e.g. a
-// The Forge world export, or a directory). Each world lands in Data/worlds/<id>
+// with no manual steps. Sources are mounted read-only at /import — a zip (e.g. an
+// export from The Forge) or a directory. Each world lands in Data/worlds/<id>
 // before provisioning, so the normal "world exists -> converge" path layers the
 // config on top. Runs once per source (fingerprinted); never overwrites a world.
 
@@ -54,18 +54,26 @@ async function findWorldDirs(root: string): Promise<string[]> {
   return [...found];
 }
 
-async function placeWorld(srcDir: string, viaRename: boolean): Promise<{ world: ImportedWorld; placed: boolean }> {
+async function placeWorld(srcDir: string, source: string, viaRename: boolean): Promise<{ world: ImportedWorld; placed: boolean }> {
   const wj = JSON.parse(await readFile(join(srcDir, 'world.json'), 'utf8')) as WorldJson;
   const id = typeof wj.id === 'string' && /^[A-Za-z0-9_.-]+$/.test(wj.id) ? wj.id : basename(srcDir);
-  const world: ImportedWorld = { id, title: wj.title ?? id, system: wj.system ?? '', source: '' };
+  const world: ImportedWorld = { id, title: wj.title ?? id, system: wj.system ?? '', source };
   const dest = join(WORLDS_DIR, id);
   if (await pathExists(dest) && (await readdir(dest).catch(() => [] as string[])).length) {
     console.log(`[quicksilver] world '${id}' already present — not overwriting`);
     return { world, placed: false };
   }
   await mkdir(WORLDS_DIR, { recursive: true });
-  if (viaRename) await rename(srcDir, dest);
-  else await cp(srcDir, dest, { recursive: true });
+  if (viaRename) {
+    await rename(srcDir, dest);
+  } else {
+    // Copy through a sibling .partial then rename, so an interrupted copy can't
+    // leave a half-written world the next run treats as already present.
+    const partial = `${dest}.partial`;
+    await rm(partial, { recursive: true, force: true }).catch(() => undefined);
+    await cp(srcDir, partial, { recursive: true });
+    await rename(partial, dest);
+  }
   console.log(`[quicksilver] imported world '${id}'`);
   return { world, placed: true };
 }
@@ -166,6 +174,45 @@ async function keepRemoteAssets(): Promise<boolean> {
   return cfg?.import?.rewriteForgeAssets === false || !!process.env.QUICKSILVER_KEEP_REMOTE_ASSETS;
 }
 
+// Best-effort: a fetch or DB error while localizing must never fail the import.
+async function localizeWorld(worldId: string): Promise<void> {
+  try {
+    const r = await rewriteForgeAssets(join(WORLDS_DIR, worldId), worldId);
+    if (r.assets || r.failed) {
+      console.log(`[quicksilver] localized ${r.assets} Forge asset(s) in ${r.docs} doc(s)${r.failed ? `; ${r.failed} unreachable, left remote` : ''}`);
+    }
+  } catch (err) {
+    console.warn(`[quicksilver] Forge asset localization for '${worldId}' failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function importOneSource(src: string, isZip: boolean, name: string, localize: boolean): Promise<ImportResult> {
+  // Zips stage under DATA_DIR so the world can be renamed into place (same
+  // filesystem); a directory is copied, leaving the mount untouched.
+  let root = src, viaRename = false, staged: string | null = null;
+  if (isZip) {
+    staged = join(STAGING_DIR, name);
+    await rm(staged, { recursive: true, force: true }).catch(() => undefined);
+    await extractZip(src, staged);
+    root = staged;
+    viaRename = true;
+  }
+  const out: ImportResult = { worlds: [], skipped: [] };
+  try {
+    const worldDirs = await findWorldDirs(root);
+    if (!worldDirs.length) console.log(`[quicksilver] no world found in import source '${name}', skipping`);
+    for (const wdir of worldDirs) {
+      const { world, placed } = await placeWorld(wdir, name, viaRename);
+      if (!placed) { out.skipped.push(world.id); continue; }
+      out.worlds.push(world);
+      if (localize) await localizeWorld(world.id);
+    }
+  } finally {
+    if (staged) await rm(staged, { recursive: true, force: true }).catch(() => undefined);
+  }
+  return out;
+}
+
 export async function importSources(): Promise<ImportResult> {
   const result: ImportResult = { worlds: [], skipped: [] };
   const entries = await readdir(IMPORT_DIR, { withFileTypes: true }).catch(() => []);
@@ -181,43 +228,19 @@ export async function importSources(): Promise<ImportResult> {
     const fp = await fingerprint(src).catch(() => null);
     if (!fp || state.sources[fp]) continue;
 
-    // Zips stage under DATA_DIR so the world can be renamed into place (same
-    // filesystem); a directory source is copied, leaving the mount untouched.
-    let root = src, viaRename = false, staged: string | null = null;
-    if (isZip) {
-      staged = join(STAGING_DIR, entry.name);
-      await rm(staged, { recursive: true, force: true }).catch(() => undefined);
-      await extractZip(src, staged);
-      root = staged;
-      viaRename = true;
-    }
-
+    // Record every source once handled — placed, skipped, or failed — so a mount
+    // left in place isn't re-scanned each boot, and one bad source never aborts
+    // the rest of provisioning.
+    let placedIds: string[] = [];
     try {
-      const worldDirs = await findWorldDirs(root);
-      if (!worldDirs.length) {
-        console.log(`[quicksilver] no world found in import source '${entry.name}', skipping`);
-        continue;
-      }
-      const placedIds: string[] = [];
-      for (const wdir of worldDirs) {
-        const { world, placed } = await placeWorld(wdir, viaRename);
-        if (placed) {
-          result.worlds.push({ ...world, source: entry.name });
-          placedIds.push(world.id);
-          if (localize) {
-            const r = await rewriteForgeAssets(join(WORLDS_DIR, world.id), world.id);
-            if (r.assets || r.failed) {
-              console.log(`[quicksilver] localized ${r.assets} Forge asset(s) in ${r.docs} doc(s)${r.failed ? `; ${r.failed} unreachable, left remote` : ''}`);
-            }
-          }
-        } else {
-          result.skipped.push(world.id);
-        }
-      }
-      state.sources[fp] = { at: new Date().toISOString(), worlds: placedIds };
-    } finally {
-      if (staged) await rm(staged, { recursive: true, force: true }).catch(() => undefined);
+      const one = await importOneSource(src, isZip, entry.name, localize);
+      result.worlds.push(...one.worlds);
+      result.skipped.push(...one.skipped);
+      placedIds = one.worlds.map(w => w.id);
+    } catch (err) {
+      console.error(`[quicksilver] import of '${entry.name}' failed, skipping: ${err instanceof Error ? err.message : String(err)}`);
     }
+    state.sources[fp] = { at: new Date().toISOString(), worlds: placedIds };
   }
 
   await saveState(state);

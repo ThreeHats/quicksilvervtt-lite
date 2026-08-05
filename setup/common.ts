@@ -11,9 +11,9 @@ async function pathExists(p: string): Promise<boolean> {
   return stat(p).then(() => true).catch(() => false);
 }
 
-// Parsed foundry-config.json, or null when absent or malformed. If the host file
-// doesn't exist, Docker bind-mounts a directory instead — guard against that by
-// checking it's actually a regular file.
+// Parsed foundry-config.json, or null when absent or malformed. If the host
+// file doesn't exist, Docker bind-mounts a directory instead — guard against
+// that by checking it's actually a regular file.
 async function readConfigFile(): Promise<unknown> {
   try {
     const s = await stat(CONFIG_PATH).catch(() => null);

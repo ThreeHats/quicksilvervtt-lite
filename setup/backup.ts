@@ -761,12 +761,17 @@ async function exportWorld(worldId: string, outputDir: string): Promise<{ file: 
   const tmp = `${file}.tmp`;
   const zip = new yazl.ZipFile();
   for await (const [abs, rel] of walkFiles(worldDir)) zip.addFile(abs, `${worldId}/${rel.split(sep).join('/')}`);
-  await new Promise<void>((resolve, reject) => {
-    const out = createWriteStream(tmp);
-    out.on('error', reject).on('close', () => resolve());
-    zip.outputStream.on('error', reject).pipe(out);
-    zip.end();
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const out = createWriteStream(tmp);
+      out.on('error', reject).on('close', () => resolve());
+      zip.outputStream.on('error', reject).pipe(out);
+      zip.end();
+    });
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined);
+    throw err;
+  }
   await rename(tmp, file);
   const bytes = (await stat(file)).size;
   log(`Exported world '${worldId}' → ${file} (${(bytes / 1e6).toFixed(1)} MB)`);
@@ -796,7 +801,7 @@ async function main(): Promise<void> {
   }
   if (args.includes('--export')) {
     const dir = await exportOutputDir();
-    for (const id of await resolveBackupWorlds({} as BackupConfig)) await exportWorld(id, dir);
+    for (const id of await resolveBackupWorlds({})) await exportWorld(id, dir);
     return;
   }
 
