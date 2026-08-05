@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-08-05
+
 ### Added
 - **Import an existing world on first boot** — mount a The Forge world export (or any Foundry world directory / zip) read-only at `/import` and each world is placed into `Data/worlds/<id>` before provisioning: extracted via the zip's central directory, placed atomically, never overwriting an existing world, and imported once per source. With no `foundry-config.json` the imported worlds are auto-provisioned (dnd5e installed, a joinable `Gamemaster` added — an imported world's original passwords can't be recovered). Remote The Forge assets (`assets.forge-vtt.com` URLs, absent from the export) are downloaded into the world's `assets/forge/` and the references rewritten local by default, so the world renders without a Forge account — opt out with `import.rewriteForgeAssets: false` or `QUICKSILVER_KEEP_REMOTE_ASSETS`. Covered by `setup/test/bootstrap.test.js`.
 - **Export a world as a portable zip** — `node backup.js --export-world <id>` (or `--export` for every world) writes an `<id>/`-rooted `.zip` (world.json + data + packs + assets) to `export.outputDir` (default `/data/quicksilver-exports`), the drop-in shape Foundry and The Forge's Import World both accept — so a world moves between hosts by unzipping into `Data/worlds/`. Exporting a real Forge world reproduced its file set exactly. Built on the existing backup machinery (`yazl`).
