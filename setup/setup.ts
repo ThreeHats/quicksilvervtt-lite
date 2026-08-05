@@ -2,6 +2,7 @@ import { ClassicLevel } from 'classic-level';
 import unzipper from 'unzipper';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
+import { createWriteStream } from 'fs';
 import { mkdir, cp, readdir, stat, readFile, writeFile, rm, rename } from 'fs/promises';
 import { join } from 'path';
 import { DATA_DIR, CONFIG_PATH, pathExists, readConfigFile } from './common';
@@ -905,6 +906,7 @@ function generateFoundryId(): string {
 
 async function downloadAndExtract(url: string, targetDir: string, auth?: BundleAuth) {
   const tmpDir = `${targetDir}.tmp`;
+  const tmpZip = `${targetDir}.tmp.zip`;
   await mkdir(tmpDir, { recursive: true });
 
   try {
@@ -912,8 +914,13 @@ async function downloadAndExtract(url: string, targetDir: string, auth?: BundleA
       throw new Error(`Failed to download ${url}: ${err instanceof Error ? err.message : String(err)}`);
     });
 
+    // Extract via the central directory, not a streaming parse: data-descriptor
+    // zips (common from GitHub) zero the local-header sizes and streaming then
+    // silently drops entries.
     const nodeStream = Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]);
-    await pipeline(nodeStream, unzipper.Extract({ path: tmpDir }));
+    await pipeline(nodeStream, createWriteStream(tmpZip));
+    const archive = await unzipper.Open.file(tmpZip);
+    await archive.extract({ path: tmpDir });
 
     // Zip may extract to a subdirectory (e.g. dnd5e/) — find where manifest lives.
     // rename() is atomic (tmpDir is a sibling of targetDir), so an interrupted
@@ -923,6 +930,7 @@ async function downloadAndExtract(url: string, targetDir: string, auth?: BundleA
     await rename(manifestDir, targetDir);
   } finally {
     await rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    await rm(tmpZip, { force: true }).catch(() => undefined);
   }
 }
 
