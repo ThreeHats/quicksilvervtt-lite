@@ -1,11 +1,11 @@
 import { ClassicLevel } from 'classic-level';
-import unzipper from 'unzipper';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { createWriteStream } from 'fs';
 import { mkdir, cp, readdir, stat, readFile, writeFile, rm, rename } from 'fs/promises';
 import { join } from 'path';
-import { DATA_DIR, CONFIG_PATH, pathExists, readConfigFile } from './common';
+import { DATA_DIR, CONFIG_PATH, pathExists, readConfigFile, extractZip } from './common';
+import { importSources, ImportedWorld } from './bootstrap';
 import { hostname as osHostname } from 'os';
 import { randomBytes, pbkdf2Sync, createHash } from 'crypto';
 
@@ -173,12 +173,13 @@ interface SetupResult {
   startedAt: string;
   finishedAt: string | null;
   foundryVersion: string | null;
-  configSource: 'file' | 'defaults' | null;
+  configSource: 'file' | 'defaults' | 'import' | null;
   worldId: string | null;   // first configured world (compat mirror of worldIds[0])
   worldIds: string[];       // all configured worlds, in config order
   success: boolean;
   error: string | null;
   steps: {
+    import: StepStatus | null;
     eula: StepStatus | null;
     // Canonical: one entry per configured system package (config `system` +
     // `systems[]`). `system` mirrors the first entry for v1 consumers.
@@ -307,6 +308,22 @@ async function signLicense(step: StepStatus) {
   console.log('[quicksilver] License signed and saved — Foundry will start without the EULA page');
 }
 
+// Provision imported worlds when there's no config file: a world entry each,
+// their system installed where we have a default manifest, and a passwordless GM
+// so the world is joinable (imported user passwords can't be recovered).
+function configFromImport(worlds: ImportedWorld[], version: FoundryVersion): Config {
+  const systems: PackageConfig[] = [];
+  for (const sys of new Set(worlds.map(w => w.system).filter(Boolean))) {
+    if (sys === 'dnd5e') systems.push({ manifest: DEFAULT_SYSTEM_MANIFESTS[version.major] ?? DEFAULT_SYSTEM_MANIFESTS['13'] });
+    else console.warn(`[quicksilver] imported world uses system '${sys}' — add its manifest to foundry-config.json to install it`);
+  }
+  return {
+    worlds: worlds.map(w => ({ id: w.id, title: w.title || w.id, system: w.system || 'dnd5e' })),
+    systems,
+    users: [{ name: 'Gamemaster' }],
+  };
+}
+
 async function main() {
   const result: SetupResult = {
     version: 2,
@@ -318,7 +335,7 @@ async function main() {
     worldIds: [],
     success: false,
     error: null,
-    steps: { eula: null, systems: [], system: null, modules: [], devModules: null, bundles: [], worlds: [], world: null, settings: null, users: null },
+    steps: { import: null, eula: null, systems: [], system: null, modules: [], devModules: null, bundles: [], worlds: [], world: null, settings: null, users: null },
   };
 
   try {
@@ -329,6 +346,10 @@ async function main() {
     result.steps.eula = { status: 'pending' };
     await recordStep(result.steps.eula, () => signLicense(result.steps.eula!));
 
+    result.steps.import = { status: 'pending' };
+    const imported = await recordStep(result.steps.import, () => importSources());
+    if (imported.worlds.length) result.steps.import.detail = `imported ${imported.worlds.map(w => w.id).join(', ')}`;
+
     // FOUNDRY_WORLD env var (set by the compose file) is used as fallback world id
     // so the default world matches what felddy will try to auto-launch.
     const defaultWorldId = (process.env.FOUNDRY_WORLD ?? 'world').trim();
@@ -338,6 +359,10 @@ async function main() {
     if (fileConfig) {
       config = fileConfig as Config;
       result.configSource = 'file';
+    } else if (imported.worlds.length > 0) {
+      console.log(`[quicksilver] No config file — provisioning ${imported.worlds.length} imported world(s)`);
+      result.configSource = 'import';
+      config = configFromImport(imported.worlds, version);
     } else {
       console.log(`[quicksilver] No config file at ${CONFIG_PATH}, using defaults`);
       result.configSource = 'defaults';
@@ -431,6 +456,7 @@ async function main() {
     // (system/world/settings/users) aren't double-counted.
     const flatSteps: Array<{ name: string; step: StepStatus }> = [
       ...(result.steps.eula ? [{ name: 'eula', step: result.steps.eula }] : []),
+      ...(result.steps.import ? [{ name: 'import', step: result.steps.import }] : []),
       ...result.steps.systems.map(step => ({ name: 'system', step })),
       ...result.steps.modules.map(step => ({ name: 'module', step })),
       ...(result.steps.devModules ? [{ name: 'devModules', step: result.steps.devModules }] : []),
@@ -914,13 +940,10 @@ async function downloadAndExtract(url: string, targetDir: string, auth?: BundleA
       throw new Error(`Failed to download ${url}: ${err instanceof Error ? err.message : String(err)}`);
     });
 
-    // Extract via the central directory, not a streaming parse: data-descriptor
-    // zips (common from GitHub) zero the local-header sizes and streaming then
-    // silently drops entries.
+    // Buffer to a file so extractZip can read the central directory.
     const nodeStream = Readable.fromWeb(res.body as Parameters<typeof Readable.fromWeb>[0]);
     await pipeline(nodeStream, createWriteStream(tmpZip));
-    const archive = await unzipper.Open.file(tmpZip);
-    await archive.extract({ path: tmpDir });
+    await extractZip(tmpZip, tmpDir);
 
     // Zip may extract to a subdirectory (e.g. dnd5e/) — find where manifest lives.
     // rename() is atomic (tmpDir is a sibling of targetDir), so an interrupted
@@ -955,5 +978,5 @@ if (require.main === module) {
   main().catch(() => process.exit(1));
 }
 
-export { main, resolveBundleManifestUrl, resolveBundleToken, bundleAuthHeaders };
+export { main, resolveBundleManifestUrl, resolveBundleToken, bundleAuthHeaders, configFromImport };
 export type { Config, BundleConfig, BundleStepResult, SetupResult };

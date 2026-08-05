@@ -40,7 +40,7 @@ FROM node:22-bookworm AS builder
 WORKDIR /quicksilver/setup
 COPY setup/package.json setup/package-lock.json* ./
 RUN npm ci
-COPY setup/setup.ts setup/backup.ts setup/common.ts setup/tsconfig.json ./
+COPY setup/setup.ts setup/backup.ts setup/common.ts setup/bootstrap.ts setup/tsconfig.json ./
 RUN npx tsc && npm prune --omit=dev
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────
