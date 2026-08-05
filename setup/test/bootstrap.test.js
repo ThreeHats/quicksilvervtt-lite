@@ -9,6 +9,7 @@ const { mkdtemp, mkdir, writeFile, readFile, rm, stat } = require('node:fs/promi
 const { join } = require('node:path');
 const zlib = require('node:zlib');
 const os = require('node:os');
+const { ClassicLevel } = require('classic-level');
 
 let ROOT, DATA, IMPORT, boot, setup;
 
@@ -105,4 +106,29 @@ test('configFromImport derives worlds, the dnd5e system, and a joinable GM', () 
   assert.deepEqual(cfg.worlds, [{ id: 'rotfm', title: 'RotFM', system: 'dnd5e' }]);
   assert.match(cfg.systems[0].manifest, /dnd5e/);
   assert.deepEqual(cfg.users, [{ name: 'Gamemaster' }]);
+});
+
+test('rewriteForgeAssets: downloads Forge CDN refs into assets/forge and rewrites the DB', async () => {
+  const wdir = join(ROOT, 'fw');
+  const store = join(wdir, 'data', 'actors');
+  await mkdir(store, { recursive: true });
+  const url = 'https://assets.forge-vtt.com/abc123/tokens/goblin.webp';
+  let db = new ClassicLevel(store, { valueEncoding: 'utf8' });
+  await db.put('!actors!x', JSON.stringify({ _id: 'x', img: url, prototypeToken: { texture: { src: url } } }));
+  await db.close();
+
+  const realFetch = global.fetch;
+  global.fetch = async () => ({ ok: true, arrayBuffer: async () => new TextEncoder().encode('IMG').buffer });
+  let res;
+  try { res = await boot.rewriteForgeAssets(wdir, 'fw'); }
+  finally { global.fetch = realFetch; }
+
+  assert.deepEqual(res, { assets: 1, docs: 1, failed: 0 });
+  db = new ClassicLevel(store, { valueEncoding: 'utf8' });
+  const doc = JSON.parse(await db.get('!actors!x'));
+  await db.close();
+  const local = 'worlds/fw/assets/forge/abc123/tokens/goblin.webp';
+  assert.equal(doc.img, local);
+  assert.equal(doc.prototypeToken.texture.src, local);
+  assert.ok((await stat(join(wdir, 'assets', 'forge', 'abc123', 'tokens', 'goblin.webp'))).isFile());
 });

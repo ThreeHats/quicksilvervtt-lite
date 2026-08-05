@@ -4,9 +4,10 @@
 // before provisioning, so the normal "world exists -> converge" path layers the
 // config on top. Runs once per source (fingerprinted); never overwrites a world.
 
+import { ClassicLevel } from 'classic-level';
 import { mkdir, rm, rename, cp, readdir, readFile, writeFile, stat } from 'fs/promises';
-import { join, basename } from 'path';
-import { DATA_DIR, pathExists, extractZip } from './common';
+import { join, basename, dirname } from 'path';
+import { DATA_DIR, pathExists, extractZip, readConfigFile } from './common';
 
 const IMPORT_DIR = process.env.QUICKSILVER_IMPORT ?? '/import';
 const WORLDS_DIR = join(DATA_DIR, 'Data', 'worlds');
@@ -69,11 +70,108 @@ async function placeWorld(srcDir: string, viaRename: boolean): Promise<{ world: 
   return { world, placed: true };
 }
 
+const FORGE_RE = /https?:\/\/assets\.forge-vtt\.com\/[^\s"'`\\)]+/g;
+
+// URL path under assets/forge/, sanitized so it can't escape the world dir.
+function forgeLocalPath(url: string): string {
+  const p = decodeURIComponent(new URL(url).pathname).replace(/^\/+/, '');
+  return p.split('/').filter(s => s && s !== '.' && s !== '..').join('/');
+}
+
+function collectForgeUrls(node: unknown, out: Set<string>): void {
+  if (typeof node === 'string') { const m = node.match(FORGE_RE); if (m) for (const u of m) out.add(u); }
+  else if (Array.isArray(node)) for (const n of node) collectForgeUrls(n, out);
+  else if (node && typeof node === 'object') for (const v of Object.values(node)) collectForgeUrls(v, out);
+}
+
+function rewriteNode(node: unknown, map: Map<string, string>): unknown {
+  if (typeof node === 'string') return node.replace(FORGE_RE, u => map.get(u) ?? u);
+  if (Array.isArray(node)) return node.map(n => rewriteNode(n, map));
+  if (node && typeof node === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(node)) out[k] = rewriteNode(v, map);
+    return out;
+  }
+  return node;
+}
+
+// data/* and packs/* LevelDB stores (dirs carrying a CURRENT marker).
+async function levelStores(worldDir: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const sub of ['data', 'packs']) {
+    const base = join(worldDir, sub);
+    for (const e of await readdir(base, { withFileTypes: true }).catch(() => [])) {
+      const dir = join(base, e.name);
+      if (e.isDirectory() && await pathExists(join(dir, 'CURRENT'))) out.push(dir);
+    }
+  }
+  return out;
+}
+
+async function fetchAsset(url: string, worldDir: string, worldId: string, cache: Map<string, string | null>): Promise<string | null> {
+  const hit = cache.get(url);
+  if (hit !== undefined) return hit;
+  let ref: string | null = null;
+  try {
+    const rel = forgeLocalPath(url);
+    const res = rel ? await fetch(url) : null;
+    if (res?.ok) {
+      const dest = join(worldDir, 'assets', 'forge', rel);
+      await mkdir(dirname(dest), { recursive: true });
+      await writeFile(dest, Buffer.from(await res.arrayBuffer()));
+      ref = `worlds/${worldId}/assets/forge/${rel}`;
+    }
+  } catch { /* unreachable asset — keep the remote url */ }
+  cache.set(url, ref);
+  return ref;
+}
+
+// Download the world's remote The Forge assets into assets/forge/ and rewrite the
+// LevelDB references to the local copies, so the world renders without a Forge
+// account. Assets that can't be fetched keep their original URL.
+export async function rewriteForgeAssets(worldDir: string, worldId: string): Promise<{ assets: number; docs: number; failed: number }> {
+  const cache = new Map<string, string | null>();
+  let docs = 0;
+  for (const store of await levelStores(worldDir)) {
+    const db = new ClassicLevel(store, { valueEncoding: 'utf8' });
+    try {
+      const updates: [string, string][] = [];
+      for await (const [key, raw] of db.iterator()) {
+        let doc: unknown;
+        try { doc = JSON.parse(raw); } catch { continue; }
+        const urls = new Set<string>();
+        collectForgeUrls(doc, urls);
+        if (!urls.size) continue;
+        const map = new Map<string, string>();
+        for (const url of urls) {
+          const ref = await fetchAsset(url, worldDir, worldId, cache);
+          if (ref) map.set(url, ref);
+        }
+        if (map.size) updates.push([key, JSON.stringify(rewriteNode(doc, map))]);
+      }
+      for (const [k, v] of updates) await db.put(k, v);
+      docs += updates.length;
+    } finally {
+      await db.close();
+    }
+  }
+  let assets = 0, failed = 0;
+  for (const ref of cache.values()) ref ? assets++ : failed++;
+  return { assets, docs, failed };
+}
+
+// Forge asset localization is on by default; opt out to keep the remote URLs.
+async function keepRemoteAssets(): Promise<boolean> {
+  const cfg = await readConfigFile() as { import?: { rewriteForgeAssets?: boolean } } | null;
+  return cfg?.import?.rewriteForgeAssets === false || !!process.env.QUICKSILVER_KEEP_REMOTE_ASSETS;
+}
+
 export async function importSources(): Promise<ImportResult> {
   const result: ImportResult = { worlds: [], skipped: [] };
   const entries = await readdir(IMPORT_DIR, { withFileTypes: true }).catch(() => []);
   if (!entries.length) return result;
 
+  const localize = !await keepRemoteAssets();
   const state = await loadState();
   for (const entry of entries) {
     const src = join(IMPORT_DIR, entry.name);
@@ -106,6 +204,12 @@ export async function importSources(): Promise<ImportResult> {
         if (placed) {
           result.worlds.push({ ...world, source: entry.name });
           placedIds.push(world.id);
+          if (localize) {
+            const r = await rewriteForgeAssets(join(WORLDS_DIR, world.id), world.id);
+            if (r.assets || r.failed) {
+              console.log(`[quicksilver] localized ${r.assets} Forge asset(s) in ${r.docs} doc(s)${r.failed ? `; ${r.failed} unreachable, left remote` : ''}`);
+            }
+          }
         } else {
           result.skipped.push(world.id);
         }
