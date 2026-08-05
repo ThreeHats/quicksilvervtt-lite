@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.3.0] - 2026-08-05
+## [0.4.0] - 2026-08-05
 
 ### Added
 - **Offline-capable, concurrency-safe boot** — when `CONTAINER_CACHE` is set, the entrypoint serves a warm cache to felddy via a `file://` release URL instead of letting it resolve the download from foundryvtt.com first, so a cached zip no longer trips the release endpoint's rate limit (HTTP 429) on concurrent starts. With `FOUNDRY_LICENSE_KEY` (or a persisted `Config/license.json`) present the account credentials are dropped too, for a fully network-free boot. The cache is split into per-version subdirectories (`<CONTAINER_CACHE>/<FOUNDRY_VERSION>/`) so several Foundry majors — each running as a different uid — share one mounted cache directory without ownership clashes on `CACHEDIR.TAG`/`backoff_state.json` (which previously left a throttled v14 container hanging instead of exiting non-zero).
