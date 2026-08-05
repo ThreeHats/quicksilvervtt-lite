@@ -46,5 +46,13 @@
     "minFreePercent": 10,
     "duplicateScan": true,
     "duplicateMinBytes": 65536
+  },
+  "import": {
+    "comment": "Worlds are auto-imported from a read-only /import mount (a Forge export zip, a world dir, or a zip of one). Set rewriteForgeAssets false to keep remote assets.forge-vtt.com URLs instead of downloading them into the world.",
+    "rewriteForgeAssets": true
+  },
+  "export": {
+    "comment": "node backup.js --export-world <id> writes a Forge/Foundry-compatible world zip here.",
+    "outputDir": "/data/quicksilver-exports"
   }
 }

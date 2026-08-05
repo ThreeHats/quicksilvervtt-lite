@@ -218,6 +218,30 @@ volumes:
 
 Any directory under `/dev-modules/` is automatically copied into the Foundry modules directory before Foundry starts.
 
+### Importing an existing world
+
+Mount an existing world read-only at `/import` and it's placed into the data dir on first boot — a The Forge world export (`.zip`), any Foundry world directory or a zip of one, or a data tree containing `worlds/<id>/`:
+
+```yaml
+volumes:
+  - ./my-forge-export.zip:/import/world.zip:ro
+```
+
+Each world lands in `Data/worlds/<id>` (extracted via the zip's central directory, placed atomically, **never overwriting** an existing world) and is imported once per source. With no `foundry-config.json`, imported worlds are auto-provisioned — their system installed (dnd5e out of the box; add other systems' manifests to the config) and a passwordless `Gamemaster` added so you can log in (an imported world's original passwords can't be recovered). With a config, list the imported world's id to converge users/settings onto it.
+
+The Forge exports reference art hosted at `assets.forge-vtt.com` that isn't in the zip. By default that art is downloaded into the world's `assets/forge/` and the references rewritten to the local copies, so the world renders without a Forge account; set `import.rewriteForgeAssets: false` (or `QUICKSILVER_KEEP_REMOTE_ASSETS=1`) to keep the remote URLs.
+
+### Exporting a world
+
+Produce a portable, Forge/Foundry-compatible archive of a world:
+
+```bash
+docker compose exec foundry node /quicksilver/setup/dist/backup.js --export-world my-world
+# --export writes every world
+```
+
+The archive is an `<id>/`-rooted `.zip` (world.json + data + packs + assets) written to `export.outputDir` (default `/data/quicksilver-exports`) — the same shape The Forge's *Import World* and a manual Foundry restore accept, so a world moves between hosts by unzipping into `Data/worlds/`.
+
 ### Re-provisioning
 
 Setup has update-not-just-create semantics: changing `foundry-config.json` and restarting the container applies the changes to an already-created world (with an orchestrator: stop Foundry, run setup, restart). Rules:
