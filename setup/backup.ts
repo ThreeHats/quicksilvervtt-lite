@@ -76,11 +76,11 @@ async function loadConfig(): Promise<Config> {
   return ((await readConfigFile()) ?? {}) as Config;
 }
 
-// ── Scheduling ────────────────────────────────────────────────────────────────
 // A job is due once the local clock passes the configured hour on the day it
 // next comes around (intervalDays after the last run). A never-run job is
 // treated as if it last ran a full interval ago, so it fires at the next
-// scheduled hour rather than immediately at container start.
+// scheduled hour if the container starts before that hour, otherwise on the
+// first cycle after boot.
 function isDue(lastRunAt: number, hour: number, intervalDays: number, now: number): boolean {
   const anchor = lastRunAt > 0 ? lastRunAt : now - intervalDays * DAY_MS;
   const d = new Date(anchor);
@@ -109,10 +109,10 @@ async function loadState(): Promise<MaintenanceState> {
 }
 
 async function saveState(state: MaintenanceState): Promise<void> {
-  await writeFile(STATE_PATH, JSON.stringify(state, null, 2));
+  const tmp = `${STATE_PATH}.tmp`;
+  await writeFile(tmp, JSON.stringify(state, null, 2));
+  await rename(tmp, STATE_PATH);
 }
-
-// ── Status file (the module-facing contract) ──────────────────────────────────
 
 interface StatusFile {
   version: number;
@@ -190,10 +190,10 @@ async function loadStatus(): Promise<StatusFile | null> {
 async function writeStatus(status: StatusFile): Promise<void> {
   status.generatedAt = new Date().toISOString();
   await mkdir(join(FOUNDRY_DATA, 'quicksilver'), { recursive: true });
-  await writeFile(STATUS_PATH, JSON.stringify(status, null, 2));
+  const tmp = `${STATUS_PATH}.tmp`;
+  await writeFile(tmp, JSON.stringify(status, null, 2));
+  await rename(tmp, STATUS_PATH);
 }
-
-// ── Discord ───────────────────────────────────────────────────────────────────
 
 const WEBHOOK_URL_RE = /^https:\/\/((ptb|canary)\.)?discord(app)?\.com\/api\/webhooks\//;
 
@@ -231,8 +231,6 @@ function deltaMb(bytes: number): string {
   return `${bytes >= 0 ? '+' : '-'}${(Math.abs(bytes) / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-// ── Archiving ─────────────────────────────────────────────────────────────────
-
 function run(cmd: string, args: string[]): Promise<number> {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { stdio: ['ignore', 'ignore', 'inherit'] });
@@ -249,8 +247,7 @@ function hasBinary(name: string): Promise<boolean> {
 // shell-parsed) and with BOTH exit codes observed — a `sh -c` pipeline reports
 // only zstd's, recording a truncated archive as ok when tar fails. Returns
 // tar's exit code (so 1 keeps its live-world-warning meaning), folded to >=2
-// when zstd fails. `-T0` lets zstd use every core, so it exploits host CPU the
-// container isn't otherwise using.
+// when zstd fails. `-T0` lets zstd use every core.
 function runTarZstd(parent: string, name: string, tmp: string): Promise<number> {
   return new Promise((resolve, reject) => {
     const tar = spawn('tar', ['-cf', '-', '-C', parent, name], { stdio: ['ignore', 'pipe', 'inherit'] });
@@ -298,6 +295,7 @@ async function archiveDir(
     await rm(tmp, { force: true }).catch(() => undefined);
     throw new Error(`tar exited ${code} archiving ${name}`);
   }
+  await rm(file, { force: true }).catch(() => undefined);
   await rename(tmp, file);
   const size = (await stat(file)).size;
   return { file, sizeBytes: size, warning: code === 1 ? 'some files changed while archiving (live world)' : null };
@@ -313,17 +311,20 @@ async function mirrorDir(
   parent: string, name: string, dest: string, linkDest: string | null,
 ): Promise<{ file: string; sizeBytes: number; warning: string | null }> {
   let warning: string | null = null;
+  const partial = `${dest}.partial`;
+  await rm(partial, { recursive: true, force: true }).catch(() => undefined);
   if (await hasBinary('rsync')) {
     const args = ['-a', '--delete'];
     if (linkDest) args.push(`--link-dest=${linkDest}`);
-    args.push(`${join(parent, name)}/`, `${dest}/`);
+    args.push(`${join(parent, name)}/`, `${partial}/`);
     const code = await run('rsync', args);
     if (code === 24) warning = 'some files vanished while mirroring (live world)';
     else if (code !== 0) throw new Error(`rsync exited ${code} mirroring ${name}`);
   } else {
     log('rsync not found — falling back to a full copy (no incremental hardlinks)');
-    await cp(join(parent, name), dest, { recursive: true });
+    await cp(join(parent, name), partial, { recursive: true });
   }
+  await rename(partial, dest);
   return { file: dest, sizeBytes: await duBytes(dest), warning };
 }
 
@@ -456,8 +457,6 @@ async function runBackup(cfg: BackupConfig, status: StatusFile): Promise<void> {
   }
 }
 
-// ── Bloat tracking ─────────────────────────────────────────────────────────────
-
 // On-disk size of a directory in bytes, via `du -sk` (POSIX; block usage, which
 // is what "how much disk is this eating" means). Returns 0 when the path is
 // missing. -sk (kilobytes) works on both GNU and busybox du.
@@ -526,7 +525,11 @@ async function findDuplicates(roots: string[], minBytes: number): Promise<Omit<D
   for (const root of roots) await collectFiles(root, minBytes, files);
 
   const bySize = new Map<number, { path: string; size: number }[]>();
-  for (const f of files) (bySize.get(f.size) ?? bySize.set(f.size, []).get(f.size)!).push(f);
+  for (const f of files) {
+    let g = bySize.get(f.size);
+    if (!g) bySize.set(f.size, g = []);
+    g.push(f);
+  }
 
   const byHash = new Map<string, { size: number; paths: string[] }>();
   for (const group of bySize.values()) {
@@ -651,9 +654,6 @@ function clampHour(hour: number | undefined, fallback: number): number {
   return Number.isFinite(n) && n >= 0 && n <= 23 ? n : fallback;
 }
 
-// Single source of truth for the schedule/retention defaults: baseStatus
-// advertises these in the status file and runOnce schedules with them — they
-// must agree.
 function clampDays(days: number | undefined): number {
   return Math.max(1, Math.floor(days ?? 1));
 }

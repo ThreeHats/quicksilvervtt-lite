@@ -5,6 +5,7 @@
 
 const { test, before, after } = require('node:test');
 const assert = require('node:assert/strict');
+const { execSync } = require('node:child_process');
 const { mkdtemp, mkdir, writeFile, readFile, readdir, rm } = require('node:fs/promises');
 const { join } = require('node:path');
 const os = require('node:os');
@@ -72,6 +73,16 @@ test('archiveDir: produces a readable tar.gz', async () => {
   const res = await backup.archiveDir(join(DATA, 'Data', 'worlds'), 'world-a', join(OUT, 'world-a.probe'), 'gzip');
   assert.match(res.file, /world-a\.probe\.tar\.gz$/);
   assert.ok(res.sizeBytes > 0);
+
+  // Actually decompress the archive and confirm a known world file round-trips.
+  const listing = execSync(`tar -tzf ${res.file}`, { encoding: 'utf8' });
+  assert.match(listing, /world-a\/world\.json/);
+  const extractDir = await mkdtemp(join(os.tmpdir(), 'qsl-probe-'));
+  execSync(`tar -xzf ${res.file} -C ${extractDir}`);
+  const roundTripped = JSON.parse(await readFile(join(extractDir, 'world-a', 'world.json'), 'utf8'));
+  assert.equal(roundTripped.id, 'world-a');
+
+  await rm(extractDir, { recursive: true, force: true });
   await rm(res.file);
 });
 
@@ -109,10 +120,8 @@ test('baseStatus: disabled job is null, enabled job reuses existing block', () =
 });
 
 test('runOnce --force twice: rotation keeps retention, history grows', async () => {
-  // Distinct timestamp so the second run does not overwrite the first archive.
-  await new Promise(r => setTimeout(r, 1100));
+  // stamp() includes milliseconds, so successive awaited runs get distinct archive names.
   await backup.runOnce(true);
-  await new Promise(r => setTimeout(r, 1100));
   await backup.runOnce(true);
   const status = JSON.parse(await readFile(backup.STATUS_PATH, 'utf8'));
 

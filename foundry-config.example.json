@@ -8,19 +8,10 @@
   "system": {
     "manifest": "https://github.com/foundryvtt/dnd5e/releases/download/release-5.0.4/system.json"
   },
-  "modules": [
-    {
-      "comment": "Add module manifest URLs here",
-      "manifest": "https://github.com/example/some-module/releases/latest/download/module.json"
-    }
-  ],
-  "bundles": [
-    {
-      "comment": "Install every module in a bundler-server bundle. Use `id` (+ optional `server`, defaults to the public base) or a direct `manifest` URL. For private bundles add `token` or `tokenFile` (docker-secret friendly).",
-      "id": "abc123",
-      "server": "https://foundry-module-bundler.fly.dev"
-    }
-  ],
+  "modulesExample": "Add module manifest URLs to the modules array, e.g. { \"manifest\": \"https://github.com/you/your-module/releases/latest/download/module.json\" }.",
+  "modules": [],
+  "bundlesExample": "Install every module in a bundler-server bundle. Add to bundles: { \"id\": \"abc123\" } (with optional \"server\", defaults to the public base) or { \"manifest\": \"https://host/bundle/abc123/manifest\" }. For private bundles add \"token\" or \"tokenFile\" (docker-secret friendly).",
+  "bundles": [],
   "users": [
     {
       "name": "Gamemaster",
@@ -35,8 +26,8 @@
     "some-module.someSettingKey": "some-value"
   },
   "backups": {
-    "comment": "mode: 'archive' (tarball per world; compression gzip|zstd|none) or 'mirror' (rsync incremental snapshot tree). Bind-mount a host path at outputDir for real disaster recovery.",
-    "enabled": true,
+    "comment": "mode: 'archive' (tarball per world; compression gzip|zstd|none) or 'mirror' (rsync incremental snapshot tree). Bind-mount a host path at outputDir for real disaster recovery. Opt in by setting enabled: true.",
+    "enabled": false,
     "hour": 4,
     "intervalDays": 1,
     "retention": 14,
@@ -47,8 +38,8 @@
     "compression": "zstd"
   },
   "bloatTracking": {
-    "comment": "Also reports host disk free space (warns below minFreePercent/minFreeBytes) and scans for byte-identical duplicated uploads.",
-    "enabled": true,
+    "comment": "Also reports host disk free space (warns below minFreePercent/minFreeBytes) and scans for byte-identical duplicated uploads. Opt in by setting enabled: true.",
+    "enabled": false,
     "hour": 5,
     "intervalDays": 1,
     "historyLength": 90,

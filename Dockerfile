@@ -29,7 +29,7 @@
 
 # felddy base tag — a major (e.g. "13", tracks that major's latest build) or a
 # full version (e.g. "13.351", pins an exact build). Either keeps Node matched.
-ARG FOUNDRY_VERSION=13
+ARG FOUNDRY_VERSION=13.351
 
 # ── Build stage ───────────────────────────────────────────────────────────────
 # classic-level ships N-API prebuilds, so the builder's Node version need not match

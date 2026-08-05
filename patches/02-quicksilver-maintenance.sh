@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Quicksilver VTT Lite — scheduled world backups + asset bloat tracking.
 # Sourced by felddy's entrypoint after setup, before Foundry launches. If either
 # job is enabled in foundry-config.json, this backgrounds a scheduler loop that

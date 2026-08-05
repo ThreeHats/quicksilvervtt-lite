@@ -144,8 +144,7 @@ interface StepStatus {
   [key: string]: unknown;
 }
 
-// Per-world step group in the result file (multi-world support). One entry
-// per configured world, in config order.
+// Per-world step group in the result file — one entry per configured world.
 interface WorldStepResult {
   id: string;
   world: StepStatus;
@@ -364,7 +363,7 @@ async function main() {
     const installedVersion = await recordStep(step, () => installPackage(sys.manifest, 'system', step));
     if (typeof step.id === 'string' && installedVersion) systemVersions[step.id] = installedVersion;
   }
-  result.steps.system = result.steps.systems[0] ?? null; // v1 compat mirror
+  result.steps.system = result.steps.systems[0] ?? null;
 
   for (const mod of config.modules ?? []) {
     const step: StepStatus = { status: 'pending', manifest: mod.manifest };
@@ -612,8 +611,7 @@ async function installBundle(bundle: BundleConfig, entry: BundleStepResult) {
   for (const member of members) {
     const step: StepStatus = { status: 'pending', manifest: member.manifest };
     entry.modules.push(step);
-    // Swallow the rethrow so one bad member doesn't abort the bundle.
-    await recordStep(step, () => installPackage(member.manifest, 'module', step, auth)).catch(() => undefined);
+    await recordStep(step, () => installPackage(member.manifest, 'module', step, auth));
   }
   entry.status = 'ok';
 }
@@ -644,6 +642,9 @@ async function installDevModules(step: StepStatus) {
 }
 
 // Returns true if the world was newly created, false if it already existed.
+// world.json metadata (coreVersion/compatibility/systemVersion) is written once
+// here at creation and is not reconciled on later runs — only settings and users
+// converge on the config after that.
 async function createWorld(world: WorldConfig, systemVersion: string, version: FoundryVersion): Promise<boolean> {
   const worldDir = join(DATA_DIR, 'Data', 'worlds', world.id);
   const worldJsonPath = join(worldDir, 'world.json');
@@ -698,7 +699,6 @@ async function upsertSettings(worldId: string, settings: Record<string, unknown>
   const db = new ClassicLevel(dbPath, { valueEncoding: 'utf8' });
   const now = Date.now();
 
-  // Index existing settings docs by their setting key.
   interface SettingsDoc { key: string; value: string; _stats?: Record<string, unknown>; [k: string]: unknown }
   const existing = new Map<string, { dbKey: string; doc: SettingsDoc }>();
   for await (const [dbKey, raw] of db.iterator({ gt: '!settings!', lt: '!settings!\uffff' })) {
@@ -814,7 +814,6 @@ async function upsertUsers(worldId: string, users: UserConfig[], step: StepStatu
   const db = new ClassicLevel(dbPath, { valueEncoding: 'utf8' });
   const now = Date.now();
 
-  // Index existing user docs by name.
   interface UserDoc { name: string; role?: number; password?: string; passwordSalt?: string; _stats?: Record<string, unknown>; [k: string]: unknown }
   const existing = new Map<string, { dbKey: string; doc: UserDoc }>();
   for await (const [dbKey, raw] of db.iterator({ gt: '!users!', lt: '!users!\uffff' })) {

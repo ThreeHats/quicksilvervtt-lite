@@ -82,6 +82,17 @@ test('archiveDir: zstd path produces a readable tar.zst', { skip: !has('zstd') }
   const res = await backup.archiveDir(join(DATA, 'Data', 'worlds'), 'w1', join(OUT, 'w1.zprobe'), 'zstd');
   assert.match(res.file, /w1\.zprobe\.tar\.zst$/);
   assert.ok(res.sizeBytes > 0);
+
+  // Actually decompress the archive and confirm a known world file round-trips.
+  const listing = execSync(`zstd -dc ${res.file} | tar -tf -`, { encoding: 'utf8' });
+  assert.match(listing, /w1\/art\/token\.png/);
+  const extractDir = await mkdtemp(join(os.tmpdir(), 'qsl-zprobe-'));
+  execSync(`zstd -dc ${res.file} | tar -xf - -C ${extractDir}`);
+  const roundTripped = await readFile(join(extractDir, 'w1', 'art', 'token.png'));
+  assert.equal(roundTripped.length, 100000);
+  assert.ok(roundTripped.every(b => b === 7));
+
+  await rm(extractDir, { recursive: true, force: true });
   await rm(res.file);
 });
 

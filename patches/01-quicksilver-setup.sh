@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Quicksilver VTT Lite — world/module/settings setup
 # Sourced by felddy/foundryvtt entrypoint via CONTAINER_PATCHES, which runs only
 # after a (re)install completes. setup.js is fully idempotent, so it is safe to
