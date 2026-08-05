@@ -9,11 +9,13 @@
   },
   "dependencies": {
     "classic-level": "^1.4.1",
-    "unzipper": "^0.12.3"
+    "unzipper": "^0.12.3",
+    "yazl": "^3.3.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/unzipper": "^0.10.10",
+    "@types/yazl": "^3.3.1",
     "typescript": "^5.8.0"
   }
 }

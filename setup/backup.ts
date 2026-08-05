@@ -16,9 +16,10 @@
 //   --force     run every enabled job now, ignoring the schedule (tests/manual)
 
 import { spawn } from 'child_process';
-import { createReadStream } from 'fs';
+import { createReadStream, createWriteStream } from 'fs';
+import yazl from 'yazl';
 import { mkdir, readdir, stat, readFile, writeFile, rm, rename, cp, statfs } from 'fs/promises';
-import { join } from 'path';
+import { join, sep } from 'path';
 import { createHash } from 'crypto';
 import { DATA_DIR, pathExists, readConfigFile } from './common';
 
@@ -53,6 +54,7 @@ interface BloatConfig {
 interface Config {
   backups?: BackupConfig;
   bloatTracking?: BloatConfig;
+  export?: { outputDir?: string };
 }
 
 // Foundry serves everything under Data/ over HTTP, so the status file the
@@ -741,6 +743,41 @@ async function runOnce(force: boolean): Promise<void> {
   if (ran) await saveState(state);
 }
 
+async function* walkFiles(root: string, rel = ''): AsyncGenerator<[string, string]> {
+  for (const e of await readdir(join(root, rel), { withFileTypes: true })) {
+    const r = rel ? join(rel, e.name) : e.name;
+    if (e.isDirectory()) yield* walkFiles(root, r);
+    else if (e.isFile()) yield [join(root, r), r];
+  }
+}
+
+// Export a world as a portable zip whose single top-level entry is <id>/ — the
+// drop-in shape Foundry and The Forge's Import World both accept.
+async function exportWorld(worldId: string, outputDir: string): Promise<{ file: string; bytes: number }> {
+  const worldDir = join(WORLDS_DIR, worldId);
+  if (!await pathExists(join(worldDir, 'world.json'))) throw new Error(`no world '${worldId}' at ${worldDir}`);
+  await mkdir(outputDir, { recursive: true });
+  const file = join(outputDir, `${worldId}.${stamp()}.zip`);
+  const tmp = `${file}.tmp`;
+  const zip = new yazl.ZipFile();
+  for await (const [abs, rel] of walkFiles(worldDir)) zip.addFile(abs, `${worldId}/${rel.split(sep).join('/')}`);
+  await new Promise<void>((resolve, reject) => {
+    const out = createWriteStream(tmp);
+    out.on('error', reject).on('close', () => resolve());
+    zip.outputStream.on('error', reject).pipe(out);
+    zip.end();
+  });
+  await rename(tmp, file);
+  const bytes = (await stat(file)).size;
+  log(`Exported world '${worldId}' → ${file} (${(bytes / 1e6).toFixed(1)} MB)`);
+  return { file, bytes };
+}
+
+async function exportOutputDir(): Promise<string> {
+  const cfg = await loadConfig();
+  return cfg.export?.outputDir ?? join(DATA_DIR, 'quicksilver-exports');
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
 
@@ -749,6 +786,20 @@ async function main(): Promise<void> {
     const config = await loadConfig();
     process.exit(config.backups?.enabled || config.bloatTracking?.enabled ? 0 : 1);
   }
+
+  const exportIdx = args.indexOf('--export-world');
+  if (exportIdx !== -1) {
+    const id = args[exportIdx + 1];
+    if (!id) { console.error('[quicksilver] --export-world requires a world id'); process.exit(2); }
+    await exportWorld(id, await exportOutputDir());
+    return;
+  }
+  if (args.includes('--export')) {
+    const dir = await exportOutputDir();
+    for (const id of await resolveBackupWorlds({} as BackupConfig)) await exportWorld(id, dir);
+    return;
+  }
+
   await runOnce(args.includes('--force'));
 }
 
@@ -759,5 +810,5 @@ if (require.main === module) {
   });
 }
 
-export { isDue, rotate, archiveDir, mirrorDir, runOnce, baseStatus, resolveBackupWorlds, diskUsage, findDuplicates, STATUS_PATH };
+export { isDue, rotate, archiveDir, mirrorDir, runOnce, baseStatus, resolveBackupWorlds, diskUsage, findDuplicates, exportWorld, STATUS_PATH };
 export type { Config, StatusFile, BackupStatus, BloatStatus };

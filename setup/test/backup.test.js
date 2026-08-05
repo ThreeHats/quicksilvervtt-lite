@@ -39,6 +39,16 @@ before(async () => {
 
 after(async () => { await rm(ROOT, { recursive: true, force: true }); });
 
+test('exportWorld: produces a world-a/ top-level zip (Forge/Foundry drop-in)', async () => {
+  const unzipper = require('unzipper');
+  const { file, bytes } = await backup.exportWorld('world-a', join(ROOT, 'exports'));
+  assert.ok(bytes > 0);
+  const paths = (await unzipper.Open.file(file)).files.map(f => f.path);
+  assert.ok(paths.length > 0 && paths.every(p => p.startsWith('world-a/')), 'every entry under world-a/');
+  assert.ok(paths.includes('world-a/world.json'));
+  assert.ok(paths.includes('world-a/data/actors'));
+});
+
 test('isDue: never-run job fires at the scheduled hour, then waits a day', () => {
   const at2pm = new Date(2026, 0, 1, 14, 0, 0).getTime();
   // Never run, hour 4 already passed today → due.
