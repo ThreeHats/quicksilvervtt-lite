@@ -1,11 +1,12 @@
 // Import an existing Foundry setup so a user can switch to quicksilvervtt-lite
-// with no manual steps. Sources are mounted read-only at /import — a zip (e.g. an
-// export from The Forge) or a directory. Each world lands in Data/worlds/<id>
-// before provisioning, so the normal "world exists -> converge" path layers the
-// config on top. Runs once per source (fingerprinted); never overwrites a world.
+// with no manual steps. Sources are mounted read-only at /import — a bare world
+// (zip or dir, e.g. an export from The Forge) or a full install/data dir. Worlds
+// land in Data/worlds/<id>, reconciled against the target build and stamped to it;
+// a full source brings its systems, modules and the rest of Data/ along too.
+// Runs once per source (fingerprinted); never overwrites a world.
 
 import { ClassicLevel } from 'classic-level';
-import { mkdir, rm, rename, cp, readdir, readFile, writeFile, stat } from 'fs/promises';
+import { mkdir, rm, rename, cp, readdir, readFile, writeFile, stat, realpath } from 'fs/promises';
 import { join, basename, dirname } from 'path';
 import { DATA_DIR, pathExists, extractZip, readConfigFile } from './common';
 
@@ -76,6 +77,42 @@ async function placeWorld(srcDir: string, source: string, viaRename: boolean): P
   }
   console.log(`[quicksilver] imported world '${id}'`);
   return { world, placed: true };
+}
+
+// Foundry won't auto-launch a world whose recorded build predates the running one
+// (createWorld stamps for the same reason), so bump every world up to it on each
+// boot — same generation only, never a downgrade, leaving real migrations to Foundry.
+export async function stampWorlds(target: string): Promise<void> {
+  for (const e of await readdir(WORLDS_DIR, { withFileTypes: true }).catch(() => [])) {
+    if (e.isDirectory()) await stampWorldCoreVersion(join(WORLDS_DIR, e.name), target);
+  }
+}
+
+async function stampWorldCoreVersion(worldDir: string, target: string): Promise<void> {
+  const path = join(worldDir, 'world.json');
+  let wj: Record<string, unknown>;
+  try { wj = JSON.parse(await readFile(path, 'utf8')); } catch { return; }
+  const core = typeof wj.coreVersion === 'string' ? wj.coreVersion : null;
+  if (!core || core === target) return;
+  if (majorOf(core) !== majorOf(target) || cmpVersion(target, core) < 0) return;
+  wj.coreVersion = target;
+  const compat = wj.compatibility && typeof wj.compatibility === 'object' && !Array.isArray(wj.compatibility)
+    ? wj.compatibility as Record<string, unknown> : {};
+  compat.verified = target;
+  wj.compatibility = compat;
+  await writeFile(path, JSON.stringify(wj, null, 2));
+  console.log(`[quicksilver] stamped world '${typeof wj.id === 'string' ? wj.id : basename(worldDir)}' to Foundry ${target} (was ${core})`);
+}
+
+// Worlds already in the data dir, for provisioning without a config file.
+export async function listWorlds(): Promise<Pick<ImportedWorld, 'id' | 'title' | 'system'>[]> {
+  const out: Pick<ImportedWorld, 'id' | 'title' | 'system'>[] = [];
+  for (const e of await readdir(WORLDS_DIR, { withFileTypes: true }).catch(() => [])) {
+    if (!e.isDirectory()) continue;
+    const wj = await readFile(join(WORLDS_DIR, e.name, 'world.json'), 'utf8').then(JSON.parse).catch(() => null) as WorldJson | null;
+    if (typeof wj?.id === 'string') out.push({ id: wj.id, title: wj.title ?? wj.id, system: wj.system ?? '' });
+  }
+  return out;
 }
 
 const FORGE_RE = /https?:\/\/assets\.forge-vtt\.com\/[^\s"'`\\)]+/g;
@@ -186,7 +223,141 @@ async function localizeWorld(worldId: string): Promise<void> {
   }
 }
 
-async function importOneSource(src: string, isZip: boolean, name: string, localize: boolean): Promise<ImportResult> {
+export interface EnvPackage { kind: 'system' | 'module'; id: string; version: string; minimum: string | null; dir: string }
+
+class EnvironmentConflict extends Error {}
+
+function versionParts(v: string): number[] { return String(v).split(/[.+-]/).map(n => parseInt(n, 10) || 0); }
+function cmpVersion(a: string, b: string): number {
+  const pa = versionParts(a), pb = versionParts(b);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) { const d = (pa[i] ?? 0) - (pb[i] ?? 0); if (d) return Math.sign(d); }
+  return 0;
+}
+const majorOf = (v: string): number => versionParts(v)[0] ?? 0;
+
+// The dir holding worlds/modules/systems — the source itself or its Data/ — or
+// null when the source is a bare world.
+async function findDataRoot(root: string): Promise<string | null> {
+  for (const cand of [root, join(root, 'Data')]) {
+    for (const sub of ['modules', 'systems', 'worlds']) {
+      if (await pathExists(join(cand, sub))) return cand;
+    }
+  }
+  return null;
+}
+
+// Installed systems and modules, read from each package's own manifest.
+async function readPackages(dataRoot: string): Promise<EnvPackage[]> {
+  const out: EnvPackage[] = [];
+  for (const kind of ['system', 'module'] as const) {
+    const base = join(dataRoot, kind === 'system' ? 'systems' : 'modules');
+    for (const e of await readdir(base, { withFileTypes: true }).catch(() => [])) {
+      let dir = join(base, e.name);
+      if (!e.isDirectory()) {
+        // Dev installs symlink packages at their checkouts; follow the link if
+        // its target is reachable (i.e. mounted into the container too). Only
+        // the package dir itself is resolved — links inside it copy verbatim,
+        // so a checkout's broken node_modules links can't fail the copy.
+        if (!e.isSymbolicLink()) continue;
+        const s = await stat(dir).catch(() => null);
+        if (!s?.isDirectory()) {
+          console.warn(`[quicksilver] ${kind} '${e.name}' is a symlink whose target isn't reachable here — mount the target or copy it into the source`);
+          continue;
+        }
+        dir = await realpath(dir).catch(() => dir);
+      }
+      const j = await readFile(join(dir, `${kind}.json`), 'utf8').then(JSON.parse).catch(() => null);
+      const id = j?.id ?? j?.name;
+      // id becomes a path component under Data/ — same rule as installPackage.
+      if (typeof id !== 'string' || !/^[A-Za-z0-9_.-]+$/.test(id) || id === '.' || id === '..') {
+        if (id) console.warn(`[quicksilver] ${kind} at '${dir}' has an unusable id, skipping`);
+        continue;
+      }
+      const min = j.compatibility?.minimum;
+      out.push({ kind, id, version: String(j.version ?? '0'), minimum: min != null ? String(min) : null, dir });
+    }
+  }
+  return out;
+}
+
+// Reasons the source can't run on the target Foundry (empty = compatible). A world
+// migrates up into a build but never down — not even a patch — and a different
+// major needs its own instance.
+export function reconcileIssues(worlds: { id: string; coreVersion?: string }[], packages: EnvPackage[], target: string): string[] {
+  const issues: string[] = [];
+  const tMajor = majorOf(target);
+  for (const w of worlds) {
+    if (!w.coreVersion) continue;
+    if (majorOf(w.coreVersion) !== tMajor) issues.push(`world '${w.id}' is Foundry ${majorOf(w.coreVersion)}; the target is ${tMajor} — deploy a separate v${majorOf(w.coreVersion)} instance`);
+    else if (cmpVersion(w.coreVersion, target) > 0) issues.push(`world '${w.id}' was saved on Foundry ${w.coreVersion}; the target build is ${target} — cannot downgrade (use a >= ${w.coreVersion} image)`);
+  }
+  for (const p of packages) {
+    if (p.minimum && cmpVersion(p.minimum, target) > 0) issues.push(`${p.kind} '${p.id}' requires Foundry >= ${p.minimum}; the target build is ${target}`);
+  }
+  return issues;
+}
+
+async function reconcileEnvironment(worldDirs: string[], packages: EnvPackage[], target: string): Promise<void> {
+  const worlds = await Promise.all(worldDirs.map(async wdir => {
+    const wj = await readFile(join(wdir, 'world.json'), 'utf8').then(JSON.parse).catch(() => ({})) as { id?: string; coreVersion?: string };
+    return { id: wj.id ?? basename(wdir), coreVersion: wj.coreVersion };
+  }));
+  const issues = reconcileIssues(worlds, packages, target);
+  if (issues.length) throw new EnvironmentConflict(`import source is incompatible with the target Foundry (${target}):\n  - ${issues.join('\n  - ')}`);
+}
+
+// Copy a system/module into place; on an id clash keep the higher version.
+async function copyPackage(p: EnvPackage): Promise<'copied' | 'upgraded' | 'skipped'> {
+  const destBase = join(DATA_DIR, 'Data', p.kind === 'system' ? 'systems' : 'modules');
+  const dest = join(destBase, p.id);
+  const existed = await pathExists(dest);
+  if (existed) {
+    const cur = await readFile(join(dest, `${p.kind}.json`), 'utf8').then(JSON.parse).then((j: { version?: unknown }) => String(j.version ?? '0')).catch(() => '0');
+    if (cmpVersion(p.version, cur) <= 0) return 'skipped';
+  }
+  // .partial + rename as in placeWorld, so an interrupted copy is retried, not
+  // mistaken for an installed package.
+  await mkdir(destBase, { recursive: true });
+  const partial = `${dest}.partial`;
+  await rm(partial, { recursive: true, force: true }).catch(() => undefined);
+  await cp(p.dir, partial, { recursive: true });
+  if (existed) await rm(dest, { recursive: true, force: true });
+  await rename(partial, dest);
+  return existed ? 'upgraded' : 'copied';
+}
+
+const PACKAGE_DIRS = new Set(['worlds', 'systems', 'modules']);
+
+// Worlds reference paths outside worlds/ — uploads, asset libraries — so the rest
+// of Data/ comes along too. Merged per file so a second source's files land beside
+// the first's; existing files are never overwritten, and each lands via .partial +
+// rename so an interrupted boot can't leave a truncated file.
+async function copyExtras(dataRoot: string): Promise<void> {
+  let copied = 0;
+  const copyFile = async (src: string, dest: string) => {
+    if (await pathExists(dest)) return;
+    await cp(src, `${dest}.partial`);
+    await rename(`${dest}.partial`, dest);
+    copied++;
+  };
+  const walk = async (src: string, dest: string) => {
+    await mkdir(dest, { recursive: true });
+    for (const e of await readdir(src, { withFileTypes: true })) {
+      if (e.isDirectory()) await walk(join(src, e.name), join(dest, e.name));
+      else if (e.isFile() || e.isSymbolicLink()) await copyFile(join(src, e.name), join(dest, e.name));
+    }
+  };
+  const destRoot = join(DATA_DIR, 'Data');
+  await mkdir(destRoot, { recursive: true });
+  for (const e of await readdir(dataRoot, { withFileTypes: true })) {
+    if (PACKAGE_DIRS.has(e.name)) continue;
+    if (e.isDirectory()) await walk(join(dataRoot, e.name), join(destRoot, e.name));
+    else if (e.isFile() || e.isSymbolicLink()) await copyFile(join(dataRoot, e.name), join(destRoot, e.name));
+  }
+  if (copied) console.log(`[quicksilver] copied ${copied} extra Data files`);
+}
+
+async function importOneSource(src: string, isZip: boolean, name: string, localize: boolean, target: string): Promise<ImportResult> {
   // Zips stage under DATA_DIR so the world can be renamed into place (same
   // filesystem); a directory is copied, leaving the mount untouched.
   let root = src, viaRename = false, staged: string | null = null;
@@ -200,7 +371,25 @@ async function importOneSource(src: string, isZip: boolean, name: string, locali
   const out: ImportResult = { worlds: [], skipped: [] };
   try {
     const worldDirs = await findWorldDirs(root);
-    if (!worldDirs.length) console.log(`[quicksilver] no world found in import source '${name}', skipping`);
+    // Reconcile before anything is placed, so an incompatible source fails the
+    // boot instead of half-importing. A full install also brings its packages.
+    const dataRoot = await findDataRoot(root);
+    const packages = dataRoot ? await readPackages(dataRoot) : [];
+    if (worldDirs.length || packages.length) await reconcileEnvironment(worldDirs, packages, target);
+    for (const p of packages) {
+      // A package that won't copy is no reason to lose the source's worlds.
+      try {
+        const action = await copyPackage(p);
+        if (action !== 'skipped') console.log(`[quicksilver] ${action} ${p.kind} '${p.id}' v${p.version}`);
+      } catch (err) {
+        console.error(`[quicksilver] could not copy ${p.kind} '${p.id}': ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    if (dataRoot) {
+      await copyExtras(dataRoot).catch(err =>
+        console.error(`[quicksilver] could not copy extra Data entries: ${err instanceof Error ? err.message : String(err)}`));
+    }
+    if (!worldDirs.length && !dataRoot) console.log(`[quicksilver] no world found in import source '${name}', skipping`);
     for (const wdir of worldDirs) {
       const { world, placed } = await placeWorld(wdir, name, viaRename);
       if (!placed) { out.skipped.push(world.id); continue; }
@@ -213,10 +402,9 @@ async function importOneSource(src: string, isZip: boolean, name: string, locali
   return out;
 }
 
-export async function importSources(): Promise<ImportResult> {
+export async function importSources(target: string): Promise<ImportResult> {
   const result: ImportResult = { worlds: [], skipped: [] };
   const entries = await readdir(IMPORT_DIR, { withFileTypes: true }).catch(() => []);
-  if (!entries.length) return result;
 
   const localize = !await keepRemoteAssets();
   const state = await loadState();
@@ -230,19 +418,23 @@ export async function importSources(): Promise<ImportResult> {
 
     // Record every source once handled — placed, skipped, or failed — so a mount
     // left in place isn't re-scanned each boot, and one bad source never aborts
-    // the rest of provisioning.
+    // the rest of provisioning. An incompatible source is the exception: it
+    // rethrows so the boot fails with the reason.
     let placedIds: string[] = [];
     try {
-      const one = await importOneSource(src, isZip, entry.name, localize);
+      const one = await importOneSource(src, isZip, entry.name, localize, target);
       result.worlds.push(...one.worlds);
       result.skipped.push(...one.skipped);
       placedIds = one.worlds.map(w => w.id);
     } catch (err) {
+      if (err instanceof EnvironmentConflict) throw err;
       console.error(`[quicksilver] import of '${entry.name}' failed, skipping: ${err instanceof Error ? err.message : String(err)}`);
     }
     state.sources[fp] = { at: new Date().toISOString(), worlds: placedIds };
+    // Saved per source, so a fatal conflict in a later one can't forget this one.
+    await saveState(state);
   }
 
-  await saveState(state);
+  await stampWorlds(target);
   return result;
 }

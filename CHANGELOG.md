@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+- **Copy a full environment on import** — point `/import` at a whole Foundry data directory (or another container's `/data`) and quicksilvervtt-lite copies its systems and modules at their exact installed versions alongside the worlds, plus the rest of `Data/` (uploads, asset libraries — merged per file, never overwriting). Everything is reconciled against the target Foundry: a source needing a newer build than the image (a world's `coreVersion`, or a package's `compatibility.minimum`) fails the boot with the exact reason instead of mis-running, and on a version clash between sources the highest is taken. Symlinked package dirs (dev checkouts) are followed when their target is also mounted. Extends the world import; covered by `setup/test/environment.test.js`.
+
+### Fixed
+- **Imported worlds now auto-launch** — every world is stamped up to the running build on each boot (same generation only, never a downgrade), so a world exported on an older patch (e.g. a Forge export) no longer parks at the setup screen, and a Foundry image upgrade can't strand previously provisioned worlds.
+- **No-config provisioning converges on every world in the data dir** — previously only the worlds imported on that same boot were provisioned, so a recreated container added a stray default world and an import interrupted by a conflict lost its `Gamemaster`.
+
 ## [0.5.0] - 2026-08-05
 
 ### Added

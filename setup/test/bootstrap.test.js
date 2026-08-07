@@ -46,7 +46,7 @@ before(async () => {
 after(async () => { await rm(ROOT, { recursive: true, force: true }); });
 
 test('imports directory and zip sources; never overwrites an existing world', async () => {
-  const r = await boot.importSources();
+  const r = await boot.importSources('13.351');
   assert.deepEqual(r.worlds.map(w => w.id).sort(), ['w1', 'w2']);
   assert.ok(r.skipped.includes('existing'));
 
@@ -58,7 +58,7 @@ test('imports directory and zip sources; never overwrites an existing world', as
 
 test('a second run re-imports nothing, even after a placed world is deleted (state dedup)', async () => {
   await rm(join(DATA, 'Data', 'worlds', 'w1'), { recursive: true, force: true });
-  const r = await boot.importSources();
+  const r = await boot.importSources('13.351');
   assert.equal(r.worlds.length, 0);
   // Not re-created: skipped by the recorded source fingerprint, not the world-exists guard.
   await assert.rejects(stat(join(DATA, 'Data', 'worlds', 'w1')));

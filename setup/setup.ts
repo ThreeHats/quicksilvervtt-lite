@@ -5,7 +5,7 @@ import { createWriteStream } from 'fs';
 import { mkdir, cp, readdir, stat, readFile, writeFile, rm, rename } from 'fs/promises';
 import { join } from 'path';
 import { DATA_DIR, CONFIG_PATH, pathExists, readConfigFile, extractZip } from './common';
-import { importSources, ImportedWorld } from './bootstrap';
+import { importSources, listWorlds, ImportedWorld } from './bootstrap';
 import { hostname as osHostname } from 'os';
 import { randomBytes, pbkdf2Sync, createHash } from 'crypto';
 
@@ -308,10 +308,10 @@ async function signLicense(step: StepStatus) {
   console.log('[quicksilver] License signed and saved — Foundry will start without the EULA page');
 }
 
-// Provision imported worlds when there's no config file: a world entry each,
-// their system installed where we have a default manifest, and a passwordless GM
-// so the world is joinable (imported user passwords can't be recovered).
-function configFromImport(worlds: ImportedWorld[], version: FoundryVersion): Config {
+// Provision the worlds already in the data dir when there's no config file: a
+// world entry each, their system installed where we have a default manifest, and
+// a passwordless GM so they're joinable (imported user passwords can't be recovered).
+function configFromImport(worlds: Pick<ImportedWorld, 'id' | 'title' | 'system'>[], version: FoundryVersion): Config {
   const systems: PackageConfig[] = [];
   for (const sys of new Set(worlds.map(w => w.system).filter(Boolean))) {
     if (sys === 'dnd5e') systems.push({ manifest: DEFAULT_SYSTEM_MANIFESTS[version.major] ?? DEFAULT_SYSTEM_MANIFESTS['13'] });
@@ -347,7 +347,7 @@ async function main() {
     await recordStep(result.steps.eula, () => signLicense(result.steps.eula!));
 
     result.steps.import = { status: 'pending' };
-    const imported = await recordStep(result.steps.import, () => importSources());
+    const imported = await recordStep(result.steps.import, () => importSources(version.full));
     if (imported.worlds.length) result.steps.import.detail = `imported ${imported.worlds.map(w => w.id).join(', ')}`;
 
     // FOUNDRY_WORLD env var (set by the compose file) is used as fallback world id
@@ -356,13 +356,17 @@ async function main() {
 
     let config: Config;
     const fileConfig = await readConfigFile();
+    // Without a config, converge on every world in the data dir — not just this
+    // boot's imports — so a recreated container re-provisions instead of adding
+    // a stray default world.
+    const diskWorlds = fileConfig ? [] : await listWorlds();
     if (fileConfig) {
       config = fileConfig as Config;
       result.configSource = 'file';
-    } else if (imported.worlds.length > 0) {
-      console.log(`[quicksilver] No config file — provisioning ${imported.worlds.length} imported world(s)`);
+    } else if (diskWorlds.length > 0) {
+      console.log(`[quicksilver] No config file — provisioning ${diskWorlds.length} world(s) in the data dir`);
       result.configSource = 'import';
-      config = configFromImport(imported.worlds, version);
+      config = configFromImport(diskWorlds, version);
     } else {
       console.log(`[quicksilver] No config file at ${CONFIG_PATH}, using defaults`);
       result.configSource = 'defaults';
