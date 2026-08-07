@@ -79,11 +79,13 @@ quicksilver_release_cache() {
     echo "[quicksilver] Cached release present; booting offline from ${zip}"
   fi
 
-  # Release offline + a license that needs no network (real key or a signed
-  # license on disk): drop the creds so felddy skips login too.
+  # Release offline + a license that needs no network: a real key, or a signature
+  # already minted for THIS host — a recreated container gets a new hostname and
+  # needs the key (or a login) to re-sign.
   [ -n "${FOUNDRY_RELEASE_URL:-}" ] || return 0
   license_key="${FOUNDRY_LICENSE_KEY:-}"
-  if [ "${#license_key}" -ge 24 ] || [ -f "${FOUNDRY_DATA:-/data}/Config/license.json" ]; then
+  license_file="${FOUNDRY_DATA:-/data}/Config/license.json"
+  if [ "${#license_key}" -ge 24 ] || { [ -f "${license_file}" ] && grep -q "\"host\": *\"$(hostname)\"" "${license_file}"; }; then
     if [ -n "${FOUNDRY_USERNAME:-}" ] || [ -n "${FOUNDRY_PASSWORD:-}" ]; then
       unset FOUNDRY_USERNAME FOUNDRY_PASSWORD
       echo "[quicksilver] License available offline; skipping foundryvtt.com login"

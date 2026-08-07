@@ -261,17 +261,19 @@ async function signLicense(step: StepStatus) {
 
   const configDir = join(DATA_DIR, 'Config');
   const licensePath = join(configDir, 'license.json');
+  const host = osHostname();
 
   try {
     const existing = JSON.parse(await readFile(licensePath, 'utf8'));
-    if (existing.signature) {
+    // The signature is host-bound: a recreated container (new hostname) or a
+    // changed key has to re-sign, or Foundry parks at the license screen.
+    if (existing.signature && existing.host === host && existing.license === raw) {
       console.log('[quicksilver] License already signed');
       step.detail = 'already signed';
       return;
     }
   } catch { /* file absent — proceed */ }
 
-  const host = osHostname();
   const body = JSON.stringify({ host, license: raw, version: '11.293' });
 
   console.log(`[quicksilver] Signing license for host "${host}"...`);

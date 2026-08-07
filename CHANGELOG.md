@@ -7,6 +7,7 @@
 
 ### Fixed
 - **Imported worlds now auto-launch** — every world is stamped up to the running build on each boot (same generation only, never a downgrade), so a world exported on an older patch (e.g. a Forge export) no longer parks at the setup screen, and a Foundry image upgrade can't strand previously provisioned worlds.
+- **License survives container recreation** — the EULA signature is host-bound, so a recreated container (new hostname) now re-signs instead of leaving Foundry at the license screen, and the offline-boot credential drop only fires when the on-disk signature is for the current host.
 - **No-config provisioning converges on every world in the data dir** — previously only the worlds imported on that same boot were provisioned, so a recreated container added a stray default world and an import interrupted by a conflict lost its `Gamemaster`.
 
 ## [0.5.0] - 2026-08-05
