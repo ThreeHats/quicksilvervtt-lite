@@ -11,8 +11,9 @@ import { randomBytes, pbkdf2Sync, createHash } from 'crypto';
 
 interface WorldConfig {
   id: string;
-  title: string;
-  system: string;
+  // Needed only to create a world — an imported one supplies its own; createWorld enforces.
+  title?: string;
+  system?: string;
   description?: string;
 }
 
@@ -89,9 +90,7 @@ function resolveWorlds(config: Config): WorldEntryConfig[] {
 
   const seen = new Set<string>();
   for (const w of entries) {
-    if (!w.id || !w.title || !w.system) {
-      throw new Error(`world entry is missing a required field (id/title/system): ${JSON.stringify({ id: w.id, title: w.title, system: w.system })}`);
-    }
+    if (!w.id) throw new Error(`world entry is missing 'id': ${JSON.stringify({ title: w.title, system: w.system })}`);
     if (seen.has(w.id)) throw new Error(`duplicate world id in config: '${w.id}'`);
     seen.add(w.id);
   }
@@ -429,7 +428,7 @@ async function main() {
       };
       result.steps.worlds.push(worldSteps);
 
-      const systemVersion = systemVersions[world.system] ?? soleSystemVersion ?? '0';
+      const systemVersion = (world.system ? systemVersions[world.system] : undefined) ?? soleSystemVersion ?? '0';
       const created = await recordStep(worldSteps.world, () => createWorld(world, systemVersion, version));
       worldSteps.world.action = created ? 'created' : 'updated';
 
@@ -694,6 +693,11 @@ async function createWorld(world: WorldConfig, systemVersion: string, version: F
   if (await pathExists(worldJsonPath)) {
     console.log(`[quicksilver] World '${world.id}' already exists, skipping creation (config changes still apply)`);
     return false;
+  }
+
+  if (!world.title || !world.system) {
+    const missing = [!world.title && 'title', !world.system && 'system'].filter(Boolean).join('/');
+    throw new Error(`world '${world.id}' does not exist and can't be created — config entry is missing ${missing}`);
   }
 
   await mkdir(join(worldDir, 'data'), { recursive: true });

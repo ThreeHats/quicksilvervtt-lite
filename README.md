@@ -126,7 +126,7 @@ Notes:
 
 - The single-world shape (`world` + top-level `system`/`users`/`settings`) keeps working unchanged; `worlds` takes precedence when both are present. `system` and `systems` can be combined (they are concatenated).
 - Each world's `world.json` records the version of *its* system (matched by system id from the installed manifest). This metadata (`coreVersion`/`compatibility`/`systemVersion`) is written once when the world is first created and is not reconciled on later runs.
-- World ids must be unique, and every entry needs `id`/`title`/`system` — violations fail setup before anything is written.
+- World ids must be unique and every entry needs an `id`; `title`/`system` are needed only to **create** a world, so an entry that just layers `users`/`settings` onto an [imported](#importing-an-existing-world) world needs only its `id`. Violations fail setup before anything is written.
 - Foundry still auto-launches only one world: whichever id `FOUNDRY_WORLD` names. The others are provisioned and selectable from the Setup screen (or launched by an orchestrator).
 - [Re-provisioning](#re-provisioning) applies per world — every world in the array is converged on its (merged) config on every start.
 

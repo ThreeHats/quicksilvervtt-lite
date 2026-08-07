@@ -10,6 +10,9 @@
 - **License survives container recreation** — the EULA signature is host-bound, so a recreated container (new hostname) now re-signs instead of leaving Foundry at the license screen, and the offline-boot credential drop only fires when the on-disk signature is for the current host.
 - **No-config provisioning converges on every world in the data dir** — previously only the worlds imported on that same boot were provisioned, so a recreated container added a stray default world and an import interrupted by a conflict lost its `Gamemaster`.
 
+### Changed
+- **Config world entries for imported worlds need only `id`** — `title`/`system` are required only when a world must actually be created; an entry that just layers `users`/`settings` onto an imported world no longer restates them.
+
 ## [0.5.0] - 2026-08-05
 
 ### Added
