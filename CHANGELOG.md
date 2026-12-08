@@ -2,16 +2,38 @@
 
 ## [Unreleased]
 
-### Added
-- **Copy a full environment on import** — point `/import` at a whole Foundry data directory (or another container's `/data`) and quicksilvervtt-lite copies its systems and modules at their exact installed versions alongside the worlds, plus the rest of `Data/` (uploads, asset libraries — merged per file, never overwriting). Everything is reconciled against the target Foundry: a source needing a newer build than the image (a world's `coreVersion`, or a package's `compatibility.minimum`) fails the boot with the exact reason instead of mis-running, and on a version clash between sources the highest is taken. Symlinked package dirs (dev checkouts) are followed when their target is also mounted. Extends the world import; covered by `setup/test/environment.test.js`.
+### Breaking
+- **A config that does not match the schema stops the boot**. Setup checks `foundry-config.json` against `foundry-config.schema.json` before it writes anything, and the setup result names the error. 0.5.0 accepted some values that the schema refuses: a `world.id` with a character that is not a letter, a digit, `_`, `.` or `-`, a `role` that is not an integer from 1 to 4, and a backup `hour`, `intervalDays` or `retention` that is a string or is out of range.
+- **An import that the image cannot run stops the boot**. This occurs when a world is from a different Foundry major, or when a world or a package needs a newer Foundry build than the image. 0.5.0 did not compare versions. Use an image of the same major as the import source, at the same build or a newer one.
+- **A release tag does not move `:<major>` and `:latest`**. These tags move only after the relay integration run and the approval of a maintainer.
+- **Foundry 11 images are no longer published**. The `:11` and `:11.315` images of 0.5.0 stay on Docker Hub, but they get no more updates. `docker build --build-arg FOUNDRY_VERSION=11.315` still builds one.
 
-### Fixed
-- **Imported worlds now auto-launch** — every world is stamped up to the running build on each boot (same generation only, never a downgrade), so a world exported on an older patch (e.g. a Forge export) no longer parks at the setup screen, and a Foundry image upgrade can't strand previously provisioned worlds.
-- **License survives container recreation** — the EULA signature is host-bound, so a recreated container (new hostname) now re-signs instead of leaving Foundry at the license screen, and the offline-boot credential drop only fires when the on-disk signature is for the current host.
-- **No-config provisioning converges on every world in the data dir** — previously only the worlds imported on that same boot were provisioned, so a recreated container added a stray default world and an import interrupted by a conflict lost its `Gamemaster`.
+### Added
+- **`versions.json` lists the supported Foundry builds**. It holds the newest 3 builds of majors 12, 13 and 14. The publish, watch, promote and test workflows read it. A build that leaves the list still builds with `docker build --build-arg FOUNDRY_VERSION=<build>`.
+- **Each supported build has its own image**. Each build gets `:<build>`. The newest build of a major also gets `:<major>`, and the newest build of the highest major also gets `:latest`.
+- **A daily watch publishes each new Foundry build as a candidate**. The watch pushes `:<build>-pre` and `:<major>-pre`, makes a GitHub pre-release, and starts a relay integration run. When a maintainer approves, the promote moves the tags and merges the `versions.json` pull request of the watch.
+- **A `system`, `systems` or `modules` entry accepts an optional `version`**. The install fails when the manifest, or a copy on disk, has a different version. An entry without `version` works as before.
+- **CI builds and boots the image**. The test workflow boots one supported build and reads `.quicksilver-setup-result.json`. Thus a broken Dockerfile or entrypoint fails before a release.
+- **An import can copy a full Foundry data directory**. Mount a `/data` directory at `/import`. Setup copies its worlds, its systems and modules at their installed versions, and the other files in `Data/`. In a world, a package and `Data/`, a symlink to a file inside the import source becomes a file. Setup skips each other symlink and writes a warning.
+- **Each image has the config schema at `/quicksilver/foundry-config.schema.json`**. Each GitHub release also has the file. The file has `x-schema-version`. This number increases only when a change can refuse a config that the previous version accepted.
+- **`qsl config export` writes the config that the last boot used**. The export replaces passwords, tokens and webhook URLs with `<redacted>`, and `--with-secrets` keeps them. A boot stops when a secret in the config is `<redacted>`.
+- **`qsl config init` writes a new config from flags**. It reads the GM password from a file or from stdin, never from an argument. It stops when that password is empty.
 
 ### Changed
-- **Config world entries for imported worlds need only `id`** — `title`/`system` are required only when a world must actually be created; an entry that just layers `users`/`settings` onto an imported world no longer restates them.
+- **A boot changes the role of a user only when the config sets `role` or resets the password**. A role that you set in Foundry stays.
+- **Without a config file, setup adds the `FOUNDRY_WORLD` world next to the worlds on disk**. This occurs only when the data directory does not have that world. When `FOUNDRY_WORLD` is not set, setup adds no world.
+- **A `null` value in `foundry-config.json` counts as an omitted key**. In `settings` and `world.settings`, a `null` value stays.
+- **An imported world with an id that is not valid gets a clean id**. 0.5.0 used the directory name as it was. Setup now also uses the zip name, changes each character that is not a letter, a digit, `_`, `.` or `-` to `-`, and writes the id into `world.json`.
+- **A config world entry for an imported world needs only `id`**. `title` and `system` are necessary only when setup must make the world.
+- **The README and `.env.example` show `FOUNDRY_VERSION` as a build argument**. At run time, the variable goes to felddy. Then felddy downloads a Foundry build that does not match the Node.js version of the image.
+
+### Fixed
+- **A damaged `.quicksilver-provision-state.json` does not reset a `Gamemaster` password**. The `users` step now fails and does not change users. Repair the file. If you remove it, each imported `Gamemaster` gets an empty password again.
+- **A `foundry-config.json` that is not valid JSON stops the boot**. Before, setup started a default world, and the run looked like a pass.
+- **An import source that fails runs again on the next boot**. The `import` step fails and names the source in `failedSources`. Before, setup recorded the source as done, and the run looked like a pass.
+- **Imported worlds start automatically**. Setup stamps `coreVersion` on each world that it manages, up to the running build of the same major, never down. These are the imported worlds, the config worlds, the `FOUNDRY_WORLD` world and the default world that setup made. Thus a world from an older patch, for example a Forge export, does not stop at the setup screen. When a stamp would make Foundry skip a core migration, the world keeps its version and the `stamp` step fails.
+- **A recreated container signs the license again**. The signature is bound to the host name. Before, Foundry stopped at the license screen. Setup also signs again when the license key changes.
+- **Without a config file, setup provisions every world in the data directory**. Before, it provisioned only the worlds that the current boot imported. Thus a recreated container added an unwanted default world. Only an imported world gets a `Gamemaster` with an empty password, and only one time. The other worlds keep their users.
 
 ## [0.5.0] - 2026-08-05
 

@@ -5,6 +5,7 @@
   "description": "Setup script for quicksilvervtt-lite Docker image",
   "scripts": {
     "build": "tsc",
+    "schema": "tsc && node dist/gen-schema.js",
     "test": "tsc && node --test"
   },
   "dependencies": {
@@ -17,5 +18,11 @@
     "@types/unzipper": "^0.10.10",
     "@types/yazl": "^3.3.1",
     "typescript": "^5.8.0"
+  },
+  "packageManager": "pnpm@10.19.0",
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "classic-level"
+    ]
   }
 }

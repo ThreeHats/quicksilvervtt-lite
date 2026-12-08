@@ -4,8 +4,9 @@ import { pipeline } from 'stream/promises';
 import { createWriteStream } from 'fs';
 import { mkdir, cp, readdir, stat, readFile, writeFile, rm, rename } from 'fs/promises';
 import { join } from 'path';
-import { DATA_DIR, CONFIG_PATH, pathExists, readConfigFile, extractZip } from './common';
-import { importSources, listWorlds, ImportedWorld } from './bootstrap';
+import { DATA_DIR, CONFIG_PATH, ConfigError, pathExists, readConfigFile, writeFileAtomic, extractZip } from './common';
+import { REDACTED, redactedSecretPaths } from './schema';
+import { importSources, ImportConfig, importedWorldIds, listWorlds, stampWorlds, coreMigrationKeys, ImportedWorld } from './bootstrap';
 import { hostname as osHostname } from 'os';
 import { randomBytes, pbkdf2Sync, createHash } from 'crypto';
 
@@ -19,6 +20,9 @@ interface WorldConfig {
 
 interface PackageConfig {
   manifest: string;
+  // Optional pin. The install fails when the manifest — or a package already on
+  // disk — holds another version, so a generated config is reproducible.
+  version?: string;
 }
 
 // A bundle from the foundry-module-bundler-server. Either `id` (resolved against
@@ -37,6 +41,9 @@ interface UserConfig {
   name: string;
   password?: string;
   role?: number; // 1=player, 2=trusted, 3=assistant GM, 4=GM (default)
+  // Not a config key: only configFromImport sets it. The boot creates or resets
+  // the user only while the provision state has no fingerprint for it.
+  provisionOnce?: boolean;
 }
 
 // A world entry in the multi-world `worlds` array: the world fields plus
@@ -180,6 +187,7 @@ interface SetupResult {
   steps: {
     import: StepStatus | null;
     eula: StepStatus | null;
+    stamp: StepStatus | null;
     // Canonical: one entry per configured system package (config `system` +
     // `systems[]`). `system` mirrors the first entry for v1 consumers.
     systems: StepStatus[];
@@ -204,10 +212,33 @@ async function writeResultFile(result: SetupResult) {
   const path = join(DATA_DIR, RESULT_FILENAME);
   try {
     await mkdir(DATA_DIR, { recursive: true });
-    await writeFile(path, JSON.stringify(result, null, 2));
+    await writeFileAtomic(path, JSON.stringify(result, null, 2));
     console.log(`[quicksilver] Wrote setup result to ${path}`);
   } catch (err) {
     console.warn(`[quicksilver] Could not write setup result file: ${err}`);
+  }
+}
+
+const EFFECTIVE_CONFIG_FILENAME = '.quicksilver-effective-config.json';
+
+// The config of this boot, for `qsl config export`. It holds secrets, thus mode
+// 0600, and it stays outside Data/, which Foundry serves. A user that lite
+// provisioned itself is left out, so a boot from the export never makes a new
+// GM with an empty password.
+async function writeEffectiveConfig(config: Config) {
+  const keep = <T extends { users?: UserConfig[] }>(entry: T): T => {
+    if (!entry.users) return entry;
+    const { users, ...rest } = entry;
+    const kept = users.filter(u => !u.provisionOnce);
+    return (kept.length ? { ...rest, users: kept } : rest) as T;
+  };
+  const effective: Config = keep({ ...config, ...(config.worlds && { worlds: config.worlds.map(keep) }) });
+  const path = join(DATA_DIR, EFFECTIVE_CONFIG_FILENAME);
+  try {
+    await mkdir(DATA_DIR, { recursive: true });
+    await writeFileAtomic(path, JSON.stringify(effective, null, 2) + '\n', 0o600);
+  } catch (err) {
+    console.warn(`[quicksilver] Could not write the effective config file: ${err}`);
   }
 }
 
@@ -249,8 +280,31 @@ async function detectFoundryVersion(): Promise<FoundryVersion> {
   return { full: `${release.generation}.${release.build}`, major: String(release.generation) };
 }
 
+// A world that a stamp would move past a core migration keeps its version, and
+// the step fails. Without the migration table, no world is stamped.
+async function stampManagedWorlds(step: StepStatus, version: FoundryVersion, ids: ReadonlySet<string>) {
+  const keys = await coreMigrationKeys(FOUNDRY_APP_DIR);
+  if (!keys) {
+    step.warning = `Could not read the core migrations of Foundry ${version.full} (dist/migrations.mjs is missing or does not parse). World stamping is off.`;
+    console.warn(`[quicksilver] ${step.warning}`);
+  }
+  const r = await stampWorlds(version.full, ids, keys);
+  if (r.stamped.length) step.stamped = r.stamped;
+  if (r.blocked.length) {
+    step.status = 'failed';
+    step.blocked = r.blocked;
+    step.error = `Foundry ${version.full} has a core migration between the version of a world and ${version.full}: ${r.blocked.map(b => `'${b.id}' (${b.migration})`).join(', ')}. These worlds are not stamped.`;
+    console.error(`[quicksilver] ${step.error}`);
+  } else if (r.unchecked.length) {
+    step.status = 'skipped';
+    step.unchecked = r.unchecked;
+  }
+}
+
+const normalizeLicense = (key: unknown) => typeof key === 'string' ? key.replace(/[\s-]/g, '').toUpperCase() : '';
+
 async function signLicense(step: StepStatus) {
-  const raw = (process.env.FOUNDRY_LICENSE_KEY ?? '').replace(/-/g, '').trim().toUpperCase();
+  const raw = normalizeLicense(process.env.FOUNDRY_LICENSE_KEY);
   if (!raw || !/^[A-Z0-9]{24}$/.test(raw)) {
     console.log('[quicksilver] FOUNDRY_LICENSE_KEY not set, skipping auto-sign (EULA click required on first run)');
     step.status = 'skipped';
@@ -266,7 +320,7 @@ async function signLicense(step: StepStatus) {
     const existing = JSON.parse(await readFile(licensePath, 'utf8'));
     // The signature is host-bound: a recreated container (new hostname) or a
     // changed key has to re-sign, or Foundry parks at the license screen.
-    if (existing.signature && existing.host === host && existing.license === raw) {
+    if (existing.signature && existing.host === host && normalizeLicense(existing.license) === raw) {
       console.log('[quicksilver] License already signed');
       step.detail = 'already signed';
       return;
@@ -299,7 +353,7 @@ async function signLicense(step: StepStatus) {
   }
 
   await mkdir(configDir, { recursive: true });
-  await writeFile(licensePath, JSON.stringify({
+  await writeFileAtomic(licensePath, JSON.stringify({
     host,
     license: raw,
     version: '11.293',
@@ -310,19 +364,33 @@ async function signLicense(step: StepStatus) {
 }
 
 // Provision the worlds already in the data dir when there's no config file: a
-// world entry each, their system installed where we have a default manifest, and
-// a passwordless GM so they're joinable (imported user passwords can't be recovered).
-function configFromImport(worlds: Pick<ImportedWorld, 'id' | 'title' | 'system'>[], version: FoundryVersion): Config {
+// world entry each, and their system installed where we have a default manifest.
+// Only a world in the import record gets a passwordless GM, because nobody can
+// recover its user passwords. The other worlds keep their users. A
+// `foundryWorld` that is not on disk gets the default world entry.
+function configFromImport(
+  worlds: Pick<ImportedWorld, 'id' | 'title' | 'system'>[],
+  version: FoundryVersion,
+  imported: Set<string>,
+  foundryWorld?: string,
+): Config {
+  const dnd5e = DEFAULT_SYSTEM_MANIFESTS[version.major] ?? DEFAULT_SYSTEM_MANIFESTS['13'];
   const systems: PackageConfig[] = [];
   for (const sys of new Set(worlds.map(w => w.system).filter(Boolean))) {
-    if (sys === 'dnd5e') systems.push({ manifest: DEFAULT_SYSTEM_MANIFESTS[version.major] ?? DEFAULT_SYSTEM_MANIFESTS['13'] });
+    if (sys === 'dnd5e') systems.push({ manifest: dnd5e });
     else console.warn(`[quicksilver] imported world uses system '${sys}' — add its manifest to foundry-config.json to install it`);
   }
-  return {
-    worlds: worlds.map(w => ({ id: w.id, title: w.title || w.id, system: w.system || 'dnd5e' })),
-    systems,
-    users: [{ name: 'Gamemaster' }],
-  };
+  const entries: WorldEntryConfig[] = worlds.map(w => ({
+    id: w.id,
+    title: w.title || w.id,
+    system: w.system || 'dnd5e',
+    ...(imported.has(w.id) ? { users: [{ name: 'Gamemaster', provisionOnce: true }] } : {}),
+  }));
+  if (foundryWorld && !worlds.some(w => w.id === foundryWorld)) {
+    entries.push({ id: foundryWorld, title: 'My World', system: 'dnd5e' });
+    if (!systems.some(s => s.manifest === dnd5e)) systems.push({ manifest: dnd5e });
+  }
+  return { worlds: entries, systems };
 }
 
 async function main() {
@@ -336,10 +404,20 @@ async function main() {
     worldIds: [],
     success: false,
     error: null,
-    steps: { import: null, eula: null, systems: [], system: null, modules: [], devModules: null, bundles: [], worlds: [], world: null, settings: null, users: null },
+    steps: { import: null, eula: null, stamp: null, systems: [], system: null, modules: [], devModules: null, bundles: [], worlds: [], world: null, settings: null, users: null },
   };
 
+  let effective: Config | null = null;
   try {
+    // First, so a malformed config fails the boot on its own error instead of
+    // partway through the import.
+    const fileConfig = await readConfigFile();
+    // A pasted export must not set a password to the placeholder text.
+    const redacted = redactedSecretPaths(fileConfig);
+    if (redacted.length) {
+      throw new ConfigError(redacted.map(p => `${p} is '${REDACTED}'. Put the real value back, or remove the key.`).join('\n'));
+    }
+
     const version = await detectFoundryVersion();
     result.foundryVersion = version.full;
     console.log(`[quicksilver] Setting up Foundry data at ${DATA_DIR} (Foundry v${version.full})`);
@@ -348,15 +426,20 @@ async function main() {
     await recordStep(result.steps.eula, () => signLicense(result.steps.eula!));
 
     result.steps.import = { status: 'pending' };
-    const imported = await recordStep(result.steps.import, () => importSources(version.full));
+    const imported = await recordStep(result.steps.import, () => importSources(version.full, fileConfig as ImportConfig | null));
     if (imported.worlds.length) result.steps.import.detail = `imported ${imported.worlds.map(w => w.id).join(', ')}`;
+    // A failed source does not stop the boot. The next boot imports it again.
+    if (imported.failed.length) {
+      result.steps.import.status = 'failed';
+      result.steps.import.failedSources = imported.failed;
+      result.steps.import.error = `import of ${imported.failed.map(f => `'${f.source}'`).join(', ')} failed; the next boot tries again`;
+    }
 
     // FOUNDRY_WORLD env var (set by the compose file) is used as fallback world id
     // so the default world matches what felddy will try to auto-launch.
     const defaultWorldId = (process.env.FOUNDRY_WORLD ?? 'world').trim();
 
     let config: Config;
-    const fileConfig = await readConfigFile();
     // Without a config, converge on every world in the data dir — not just this
     // boot's imports — so a recreated container re-provisions instead of adding
     // a stray default world.
@@ -367,7 +450,7 @@ async function main() {
     } else if (diskWorlds.length > 0) {
       console.log(`[quicksilver] No config file — provisioning ${diskWorlds.length} world(s) in the data dir`);
       result.configSource = 'import';
-      config = configFromImport(diskWorlds, version);
+      config = configFromImport(diskWorlds, version, await importedWorldIds(), process.env.FOUNDRY_WORLD?.trim() || undefined);
     } else {
       console.log(`[quicksilver] No config file at ${CONFIG_PATH}, using defaults`);
       result.configSource = 'defaults';
@@ -377,9 +460,21 @@ async function main() {
         settings: { 'core.nue.shownTips': true },
       };
     }
+    effective = config;
     const worlds = resolveWorlds(config);
     result.worldIds = worlds.map(w => w.id);
     result.worldId = worlds[0].id;
+
+    // Stamp only the worlds that lite manages: the imported worlds, the worlds
+    // in a config file, and FOUNDRY_WORLD. Without a config, lite also manages
+    // the default world, because lite made it.
+    const stampIds = await importedWorldIds();
+    if (result.configSource === 'file') for (const w of worlds) stampIds.add(w.id);
+    else if (worlds.some(w => w.id === defaultWorldId)) stampIds.add(defaultWorldId);
+    const envWorld = process.env.FOUNDRY_WORLD?.trim();
+    if (envWorld) stampIds.add(envWorld);
+    result.steps.stamp = { status: 'pending' };
+    await recordStep(result.steps.stamp, () => stampManagedWorlds(result.steps.stamp!, version, stampIds));
 
     // Systems are installed instance-wide (Data/systems is shared by every
     // world). Installed versions are tracked by system id so each world.json
@@ -392,7 +487,7 @@ async function main() {
     for (const sys of systemConfigs) {
       const step: StepStatus = { status: 'pending', manifest: sys.manifest };
       result.steps.systems.push(step);
-      const installedVersion = await recordStep(step, () => installPackage(sys.manifest, 'system', step));
+      const installedVersion = await recordStep(step, () => installPackage(sys, 'system', step));
       if (typeof step.id === 'string' && installedVersion) systemVersions[step.id] = installedVersion;
     }
     result.steps.system = result.steps.systems[0] ?? null;
@@ -400,7 +495,7 @@ async function main() {
     for (const mod of config.modules ?? []) {
       const step: StepStatus = { status: 'pending', manifest: mod.manifest };
       result.steps.modules.push(step);
-      await recordStep(step, () => installPackage(mod.manifest, 'module', step));
+      await recordStep(step, () => installPackage(mod, 'module', step));
     }
 
     result.steps.devModules = { status: 'pending' };
@@ -462,6 +557,7 @@ async function main() {
     const flatSteps: Array<{ name: string; step: StepStatus }> = [
       ...(result.steps.eula ? [{ name: 'eula', step: result.steps.eula }] : []),
       ...(result.steps.import ? [{ name: 'import', step: result.steps.import }] : []),
+      ...(result.steps.stamp ? [{ name: 'stamp', step: result.steps.stamp }] : []),
       ...result.steps.systems.map(step => ({ name: 'system', step })),
       ...result.steps.modules.map(step => ({ name: 'module', step })),
       ...(result.steps.devModules ? [{ name: 'devModules', step: result.steps.devModules }] : []),
@@ -480,6 +576,7 @@ async function main() {
     if (!result.success) {
       result.error = `step(s) failed: ${failed.map(f => f.name).join(', ')}`;
     }
+    await writeEffectiveConfig(config);
     await writeResultFile(result);
 
     console.log('[quicksilver] Setup complete');
@@ -488,6 +585,7 @@ async function main() {
     console.error('[quicksilver] Setup failed:', err);
     result.success = false;
     if (!result.error) result.error = err instanceof Error ? err.message : String(err);
+    if (effective) await writeEffectiveConfig(effective);
     await writeResultFile(result);
     throw err;
   }
@@ -513,7 +611,23 @@ async function fetchWithAuth(url: string, auth?: BundleAuth): Promise<Response> 
   return res;
 }
 
-async function installPackage(manifestUrl: string, type: 'system' | 'module', step: StepStatus, auth?: BundleAuth): Promise<string | null> {
+// The version a package on disk declares, or null when its manifest is unreadable.
+async function installedVersionOf(dir: string, type: 'system' | 'module'): Promise<string | null> {
+  return readFile(join(dir, `${type}.json`), 'utf8')
+    .then(JSON.parse)
+    .then((j: { version?: unknown }) => j.version != null ? String(j.version) : null)
+    .catch(() => null);
+}
+
+function failPin(step: StepStatus, msg: string): null {
+  console.error(`[quicksilver] package '${step.id}': ${msg}`);
+  step.status = 'failed';
+  step.error = msg;
+  return null;
+}
+
+async function installPackage(pkg: PackageConfig, type: 'system' | 'module', step: StepStatus, auth?: BundleAuth): Promise<string | null> {
+  const manifestUrl = pkg.manifest;
   console.log(`[quicksilver] Fetching ${type} manifest: ${manifestUrl}`);
   let manifest: ManifestJson;
   try {
@@ -548,9 +662,23 @@ async function installPackage(manifestUrl: string, type: 'system' | 'module', st
   const targetDir = join(DATA_DIR, 'Data', subDir, id);
 
   if (await pathExists(targetDir)) {
+    // A pin is checked against what is on disk, not against the manifest — the
+    // installed copy is what the world will run.
+    let installed: string | null = null;
+    if (pkg.version) {
+      installed = await installedVersionOf(targetDir, type);
+      step.version = installed;
+      if (installed !== pkg.version) return failPin(step, `pinned v${pkg.version} but v${installed ?? '?'} is already installed`);
+    }
     console.log(`[quicksilver] ${type} '${id}' already present, skipping`);
     step.detail = 'already present';
-    return manifest.version ?? null;
+    return installed ?? manifest.version ?? null;
+  }
+
+  // A manifest URL resolves to whatever version it holds today, so a pin that no
+  // longer matches fails rather than installing something else quietly.
+  if (pkg.version && manifest.version !== pkg.version) {
+    return failPin(step, `pinned v${pkg.version} but the manifest resolves to v${manifest.version ?? '?'}`);
   }
 
   const downloadUrl = manifest.download;
@@ -652,7 +780,7 @@ async function installBundle(bundle: BundleConfig, entry: BundleStepResult) {
   for (const member of members) {
     const step: StepStatus = { status: 'pending', manifest: member.manifest };
     entry.modules.push(step);
-    await recordStep(step, () => installPackage(member.manifest, 'module', step, auth));
+    await recordStep(step, () => installPackage({ manifest: member.manifest }, 'module', step, auth));
   }
   entry.status = 'ok';
 }
@@ -835,26 +963,46 @@ function passwordFingerprint(name: string, password: string): string {
   return createHash('sha256').update(`${name}\0${password}`).digest('hex');
 }
 
+// Only an absent file gives an empty state. A file that does not parse throws:
+// an empty state would reset each provisionOnce user that has a password.
 async function loadProvisionState(): Promise<ProvisionState> {
+  let raw: string;
   try {
-    const state = JSON.parse(await readFile(join(DATA_DIR, STATE_FILENAME), 'utf8')) as ProvisionState;
-    if (state && typeof state === 'object' && state.worlds && typeof state.worlds === 'object') return state;
-  } catch { /* absent or malformed — start fresh */ }
-  return { version: 1, worlds: {} };
+    raw = await readFile(join(DATA_DIR, STATE_FILENAME), 'utf8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { version: 1, worlds: {} };
+    throw err;
+  }
+  let state: ProvisionState | null = null;
+  try { state = JSON.parse(raw) as ProvisionState; } catch { /* reported below */ }
+  if (state && typeof state === 'object' && state.worlds && typeof state.worlds === 'object') return state;
+  throw new Error(`${STATE_FILENAME} is not a valid provision state. Users are not changed. Repair the file. If you remove it, each imported Gamemaster gets an empty password again.`);
 }
 
 async function saveProvisionState(state: ProvisionState) {
-  await writeFile(join(DATA_DIR, STATE_FILENAME), JSON.stringify(state, null, 2));
+  await writeFileAtomic(join(DATA_DIR, STATE_FILENAME), JSON.stringify(state, null, 2));
 }
 
-// Upsert world users, matched by name: missing users are created, existing
-// ones have their role and password converged on the config, and users not
-// in the config (including any created in-app) are left untouched.
+// Upsert world users by name: create each missing user, and leave users not
+// in the config (including any created in-app) as they are. An existing user
+// gets the config password when that password changes. Its role changes only
+// when the config sets `role` or when the password resets. A `provisionOnce`
+// user that has a fingerprint stays as it is, also after a rename or delete
+// in Foundry.
 async function upsertUsers(worldId: string, users: UserConfig[], step: StepStatus) {
+  let state: ProvisionState;
+  try {
+    state = await loadProvisionState();
+  } catch (err) {
+    step.status = 'failed';
+    step.error = err instanceof Error ? err.message : String(err);
+    console.error(`[quicksilver] Users for world '${worldId}': ${step.error}`);
+    return;
+  }
+
   const dbPath = join(DATA_DIR, 'Data', 'worlds', worldId, 'data', 'users');
   await mkdir(dbPath, { recursive: true });
 
-  const state = await loadProvisionState();
   const worldState = (state.worlds[worldId] ??= { userPasswords: {} });
 
   const db = new ClassicLevel(dbPath, { valueEncoding: 'utf8' });
@@ -876,14 +1024,17 @@ async function upsertUsers(worldId: string, users: UserConfig[], step: StepStatu
     // passwordless join path, so a hash must always be stored.
     const password = user.password ?? '';
     const fingerprint = passwordFingerprint(user.name, password);
-    const role = user.role ?? 4;
     const prior = existing.get(user.name);
+    if (user.provisionOnce && worldState.userPasswords[user.name] !== undefined) {
+      unchanged++;
+      continue;
+    }
 
     if (!prior) {
       const id = generateFoundryId();
       const doc: Record<string, unknown> = {
         name: user.name,
-        role,
+        role: user.role ?? 4,
         _id: id,
         avatar: null,
         character: null,
@@ -904,15 +1055,17 @@ async function upsertUsers(worldId: string, users: UserConfig[], step: StepStatu
     }
 
     let changed = false;
-    if (prior.doc.role !== role) {
-      prior.doc.role = role;
-      changed = true;
-    }
-    if (worldState.userPasswords[user.name] !== fingerprint) {
+    const reset = worldState.userPasswords[user.name] !== fingerprint;
+    if (reset) {
       const { hash, salt } = await makePassword(password);
       prior.doc.password = hash;
       prior.doc.passwordSalt = salt;
       worldState.userPasswords[user.name] = fingerprint;
+      changed = true;
+    }
+    const role = user.role ?? (reset ? 4 : undefined);
+    if (role !== undefined && prior.doc.role !== role) {
+      prior.doc.role = role;
       changed = true;
     }
     if (changed) {
@@ -988,5 +1141,5 @@ if (require.main === module) {
   main().catch(() => process.exit(1));
 }
 
-export { main, resolveBundleManifestUrl, resolveBundleToken, bundleAuthHeaders, configFromImport };
+export { main, installPackage, resolveBundleManifestUrl, resolveBundleToken, bundleAuthHeaders, configFromImport, DEFAULT_SYSTEM_MANIFESTS, EFFECTIVE_CONFIG_FILENAME, detectFoundryVersion };
 export type { Config, BundleConfig, BundleStepResult, SetupResult };

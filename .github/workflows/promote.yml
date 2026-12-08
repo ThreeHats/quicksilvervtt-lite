@@ -1,0 +1,417 @@
+name: Promote
+
+# qsl-pipeline sends relay-result when the relay run of a candidate ends. When
+# the run passed, the promote job waits for the approval of the environment
+# `promote`. Then it points :<build> at the tested digest, and also :<major> and
+# :latest where versions.json says so. A retag copies the index. It does not
+# rebuild. The watch opens one pull request for each major, named after its
+# newest build. Only the promote of that build merges it, thus no untested
+# build gets into versions.json.
+#
+# On a lite release tag, the promote of the newest build of a major also moves
+# :<build> of each older supported build of that major to its :<build>-<rel>
+# image. The relay tested the same lite code on the newest build only.
+#
+# The environment `promote` holds PIPELINE_APP_ID and PIPELINE_APP_PRIVATE_KEY.
+# It allows only main, and the maintainer is its required reviewer. A manual
+# run with dry_run prints the commands and changes nothing.
+
+on:
+  repository_dispatch:
+    types: [relay-result]
+  workflow_dispatch:
+    inputs:
+      build:
+        description: "Foundry build, for example 14.368"
+        required: true
+        type: string
+      digest:
+        description: "Tested index digest of :<build>-pre (sha256:...)"
+        required: true
+        type: string
+      release_tag:
+        description: "GitHub pre-release tag: foundry-<build>-<run> or <x.y.z>"
+        required: true
+        type: string
+      pr:
+        description: "versions.json pull request number (empty for none)"
+        required: false
+        type: string
+      dry_run:
+        description: "Print the commands and change nothing"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  REPO: threehats/quicksilvervtt-lite
+
+jobs:
+  # Every value goes through a pattern check here. The promote job reads only
+  # the checked outputs of this job.
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.inputs.outputs.build }}
+      major: ${{ steps.inputs.outputs.major }}
+      digest: ${{ steps.inputs.outputs.digest }}
+      release_tag: ${{ steps.inputs.outputs.release_tag }}
+      pr: ${{ steps.inputs.outputs.pr }}
+      dry_run: ${{ steps.inputs.outputs.dry_run }}
+      promote: ${{ steps.inputs.outputs.promote }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check the inputs
+        id: inputs
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::A promote runs only on main."
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = repository_dispatch ]; then SRC=.client_payload; else SRC=.inputs; fi
+          field() { jq -r --arg k "$1" "$SRC"'[$k] | if . == null then "" else tostring end' "$GITHUB_EVENT_PATH"; }
+          check() {
+            if ! [[ $2 =~ $3 ]]; then
+              echo "::error::The input $1 does not match $3."
+              exit 1
+            fi
+          }
+
+          BUILD=$(field build)
+          DIGEST=$(field digest)
+          RELEASE_TAG=$(field release_tag)
+          PR=$(field pr)
+          check build "$BUILD" '^[0-9]+\.[0-9]+$'
+          check digest "$DIGEST" '^sha256:[0-9a-f]{64}$'
+          check release_tag "$RELEASE_TAG" '^(foundry-[0-9]+\.[0-9]+-[0-9]+|[0-9]+\.[0-9]+\.[0-9]+)$'
+          check pr "$PR" '^[0-9]*$'
+          if [[ $RELEASE_TAG == foundry-* && $RELEASE_TAG != "foundry-$BUILD-"* ]]; then
+            echo "::error::The input release_tag names a different build."
+            exit 1
+          fi
+          if [[ $RELEASE_TAG != foundry-* && -n $PR ]]; then
+            echo "::error::A lite release has no pull request."
+            exit 1
+          fi
+
+          if [ "$GITHUB_EVENT_NAME" = repository_dispatch ]; then
+            OUTCOME=$(field outcome)
+            RELAY_RUN=$(field relay_run)
+            check outcome "$OUTCOME" '^(passed|setup-failure|relay-failure)$'
+            check relay_run "$RELAY_RUN" '^https://github\.com/ThreeHats/qsl-pipeline/actions/runs/[0-9]+$'
+            SUMMARY=$(field summary | tr -cd 'A-Za-z0-9 ,.:;()_-' | cut -c1-200)
+            DRY_RUN=false
+          else
+            OUTCOME=passed
+            RELAY_RUN=""
+            SUMMARY="manual promote"
+            DRY_RUN=$(field dry_run)
+            DRY_RUN=${DRY_RUN:-false}
+            check dry_run "$DRY_RUN" '^(true|false)$'
+          fi
+
+          {
+            echo "build=$BUILD"
+            echo "major=${BUILD%%.*}"
+            echo "digest=$DIGEST"
+            echo "release_tag=$RELEASE_TAG"
+            echo "pr=$PR"
+            echo "dry_run=$DRY_RUN"
+            echo "outcome=$OUTCOME"
+            echo "summary=$SUMMARY"
+            echo "relay_run=$RELAY_RUN"
+            echo "promote=$([ "$OUTCOME" = passed ] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Post to Discord
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_PIPELINE_WEBHOOK }}
+          BUILD: ${{ steps.inputs.outputs.build }}
+          RELEASE_TAG: ${{ steps.inputs.outputs.release_tag }}
+          OUTCOME: ${{ steps.inputs.outputs.outcome }}
+          SUMMARY: ${{ steps.inputs.outputs.summary }}
+          DRY_RUN: ${{ steps.inputs.outputs.dry_run }}
+        run: |
+          RUN="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          PREFIX=""
+          if [ "$DRY_RUN" = true ]; then PREFIX="dry run, "; fi
+          if [ "$OUTCOME" != passed ]; then
+            .github/scripts/notify-discord.sh "quicksilvervtt-lite promote: Foundry $BUILD ($RELEASE_TAG) is not promoted. Relay outcome: $OUTCOME ($SUMMARY). Run: $RUN"
+          else
+            .github/scripts/notify-discord.sh "quicksilvervtt-lite promote: ${PREFIX}Foundry $BUILD ($RELEASE_TAG) waits for approval ($SUMMARY). Run: $RUN"
+          fi
+
+  promote:
+    needs: gate
+    if: needs.gate.outputs.promote == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: promote
+    # One promote at a time, in order, because each one reads versions.json on
+    # main after the merge of another.
+    concurrency:
+      group: promote
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: write
+      pull-requests: read
+    env:
+      BUILD: ${{ needs.gate.outputs.build }}
+      MAJOR: ${{ needs.gate.outputs.major }}
+      DIGEST: ${{ needs.gate.outputs.digest }}
+      RELEASE_TAG: ${{ needs.gate.outputs.release_tag }}
+      PR: ${{ needs.gate.outputs.pr }}
+      DRY_RUN: ${{ needs.gate.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          package_json_file: setup/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: setup/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: setup
+      - run: pnpm run build
+        working-directory: setup
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      # The payload digest is used only when :<build>-pre still points at it.
+      # Else another candidate of the build replaced the tested image.
+      - name: Check that :<build>-pre has the tested digest
+        run: |
+          PRE=$(docker buildx imagetools inspect "$REPO:$BUILD-pre" --format '{{json .Manifest.Digest}}' | jq -r .)
+          if [ "$PRE" != "$DIGEST" ]; then
+            echo "::error::$REPO:$BUILD-pre is $PRE, not the tested digest $DIGEST. Another candidate moved :$BUILD-pre."
+            exit 1
+          fi
+
+      - name: Check the pull request
+        id: pr
+        if: env.PR != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          INFO=$(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json state,baseRefName,headRefName,headRefOid,isCrossRepository)
+          if ! jq -e --arg m "$MAJOR" '.baseRefName == "main" and (.isCrossRepository | not) and (.headRefName | startswith("watch/foundry-\($m)."))' <<< "$INFO" > /dev/null; then
+            echo "::error::Pull request #$PR is not a watch pull request of Foundry $MAJOR."
+            exit 1
+          fi
+          NEWEST=$(jq -r '.headRefName | ltrimstr("watch/foundry-")' <<< "$INFO")
+          if ! [[ $NEWEST =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Pull request #$PR has no build in its branch name."
+            exit 1
+          fi
+          # A later watch run closes the pull request when it opens a newer one.
+          # The build of a closed pull request, or an older build of an open
+          # one, is then not in versions.json on main, thus only :<build> moves.
+          # A merged pull request needs no merge.
+          STATE=$(jq -r .state <<< "$INFO")
+          if [ "$STATE" != OPEN ] && [ "$STATE" != MERGED ] && [ "$STATE" != CLOSED ]; then
+            echo "::error::Pull request #$PR is $STATE."
+            exit 1
+          fi
+          MERGE=false
+          if [ "$STATE" = OPEN ] && [ "$BUILD" = "$NEWEST" ]; then MERGE=true; fi
+          {
+            echo "state=$STATE"
+            echo "newest=$NEWEST"
+            echo "merge=$MERGE"
+            echo "head=$(jq -r .headRefOid <<< "$INFO")"
+          } >> "$GITHUB_OUTPUT"
+
+      - id: app
+        if: steps.pr.outputs.merge == 'true' && env.DRY_RUN != 'true'
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.PIPELINE_APP_ID }}
+          private-key: ${{ secrets.PIPELINE_APP_PRIVATE_KEY }}
+          owner: ThreeHats
+          repositories: quicksilvervtt-lite
+          permission-contents: write
+          permission-pull-requests: write
+
+      # The App token makes GitHub run the push workflows on main.
+      - name: Merge the pull request
+        if: steps.pr.outputs.merge == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          HEAD: ${{ steps.pr.outputs.head }}
+        run: |
+          if [ "$DRY_RUN" = true ]; then
+            echo "dry run: gh pr merge $PR --squash --match-head-commit $HEAD"
+          else
+            gh pr merge "$PR" -R "$GITHUB_REPOSITORY" --squash --match-head-commit "$HEAD"
+          fi
+
+      # A dry run reads versions.json from the merge ref of the open pull
+      # request, which is main after the merge.
+      - name: Read versions.json from main after the merge
+        env:
+          MERGE: ${{ steps.pr.outputs.merge }}
+        run: |
+          REF=refs/heads/main
+          if [ "$DRY_RUN" = true ] && [ "$MERGE" = true ]; then REF="refs/pull/$PR/merge"; fi
+          git fetch --depth=1 origin "$REF"
+          git checkout FETCH_HEAD -- versions.json
+
+      # :<major> and :latest move only when :<major>-pre has the tested digest
+      # too. No tag moves before every digest is read.
+      - name: Plan the tags
+        id: plan
+        run: |
+          digest_of() {
+            local out
+            if out=$(docker buildx imagetools inspect "$1" --format '{{json .Manifest.Digest}}' 2>&1); then
+              jq -r . <<< "$out"
+            elif grep -q "not found" <<< "$out"; then
+              echo none
+            else
+              echo "$out" >&2
+              return 1
+            fi
+          }
+
+          node setup/dist/versions.js matrix "$BUILD" > "$RUNNER_TEMP/row.json"
+          MAJOR_TAG=$(jq -r '.[0].majorTag' "$RUNNER_TEMP/row.json")
+          LATEST=$(jq -r '.[0].latest' "$RUNNER_TEMP/row.json")
+          TAGS=("$BUILD")
+          HELD=()
+          if [ "$MAJOR_TAG" = true ]; then
+            FLOATING=("$MAJOR")
+            if [ "$LATEST" = true ]; then FLOATING+=(latest); fi
+            MAJOR_PRE=$(digest_of "$REPO:$MAJOR-pre")
+            if [ "$MAJOR_PRE" = "$DIGEST" ]; then TAGS+=("${FLOATING[@]}"); else HELD=("${FLOATING[@]}"); fi
+          fi
+
+          OLDER=()
+          if [[ $RELEASE_TAG =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            node setup/dist/versions.js matrix > "$RUNNER_TEMP/all.json"
+            mapfile -t OTHERS < <(jq -r --arg m "$MAJOR" --arg b "$BUILD" \
+              '.[] | select(.major == $m and (.majorTag | not) and .build != $b) | .build' "$RUNNER_TEMP/all.json")
+            for B in "${OTHERS[@]}"; do
+              REL_DIGEST=$(digest_of "$REPO:$B-$RELEASE_TAG")
+              # A build that a watch pull request added after the release tag
+              # has no release image.
+              if [ "$REL_DIGEST" = none ]; then
+                echo "::notice::$REPO:$B-$RELEASE_TAG does not exist. $REPO:$B does not move."
+                continue
+              fi
+              CURRENT=$(digest_of "$REPO:$B")
+              if [ "$CURRENT" = "$REL_DIGEST" ]; then
+                echo "$REPO:$B already points at $REL_DIGEST."
+                continue
+              fi
+              OLDER+=("$B=$REL_DIGEST")
+            done
+          fi
+
+          {
+            echo "tags=${TAGS[*]}"
+            echo "held=${HELD[*]}"
+            echo "older=${OLDER[*]}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Move to $DIGEST: ${TAGS[*]}"
+          echo "Held: ${HELD[*]:-none}"
+          echo "Older builds: ${OLDER[*]:-none}"
+
+      # imagetools create can write a new index with a new digest. Such a tag
+      # does not point at the tested image, thus the job fails.
+      - name: Move the tags
+        env:
+          TAGS: ${{ steps.plan.outputs.tags }}
+          OLDER: ${{ steps.plan.outputs.older }}
+        run: |
+          retag() {
+            local digest=$1 tag got
+            shift
+            local args=()
+            for tag in "$@"; do args+=(-t "$REPO:$tag"); done
+            if [ "$DRY_RUN" = true ]; then
+              echo "dry run: docker buildx imagetools create ${args[*]} $REPO@$digest"
+              return
+            fi
+            docker buildx imagetools create "${args[@]}" "$REPO@$digest"
+            for tag in "$@"; do
+              got=$(docker buildx imagetools inspect "$REPO:$tag" --format '{{json .Manifest.Digest}}' | jq -r .)
+              if [ "$got" != "$digest" ]; then
+                echo "::error::$REPO:$tag is $got after the retag, not $digest."
+                exit 1
+              fi
+            done
+          }
+
+          read -ra MOVE <<< "$TAGS"
+          retag "$DIGEST" "${MOVE[@]}"
+          read -ra PAIRS <<< "$OLDER"
+          for PAIR in "${PAIRS[@]}"; do
+            retag "${PAIR#*=}" "${PAIR%%=*}"
+          done
+
+      # A lite release stays a pre-release until the promote of each major.
+      # The maintainer marks it as a release by hand.
+      - name: Mark the candidate as a release
+        if: startsWith(env.RELEASE_TAG, 'foundry-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$DRY_RUN" = true ]; then
+            echo "dry run: gh release edit $RELEASE_TAG --prerelease=false --latest=false"
+          else
+            gh release edit "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --prerelease=false --latest=false
+          fi
+
+      - name: Post to Discord
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_PIPELINE_WEBHOOK }}
+          TAGS: ${{ steps.plan.outputs.tags }}
+          HELD: ${{ steps.plan.outputs.held }}
+          OLDER: ${{ steps.plan.outputs.older }}
+          STATE: ${{ steps.pr.outputs.state }}
+          MERGE: ${{ steps.pr.outputs.merge }}
+          NEWEST: ${{ steps.pr.outputs.newest }}
+        run: |
+          list() { printf ':%s, ' "$@" | sed 's/, $//'; }
+          read -ra MOVE <<< "$TAGS"
+          read -ra WAIT <<< "$HELD"
+          read -ra PAIRS <<< "$OLDER"
+          PREFIX=""
+          if [ "$DRY_RUN" = true ]; then PREFIX="dry run, "; fi
+          MSG="quicksilvervtt-lite promote: ${PREFIX}promoted Foundry $BUILD ($RELEASE_TAG). Moved $(list "${MOVE[@]}") to $DIGEST."
+          if [ "${#WAIT[@]}" -gt 0 ]; then
+            MSG+=" Not moved: $(list "${WAIT[@]}"). Another candidate moved :$MAJOR-pre."
+          fi
+          if [ "$STATE" = CLOSED ]; then
+            MSG+=" Pull request #$PR is closed. The versions.json entry of Foundry $BUILD waits on the newer watch pull request."
+          elif [ "$STATE" = OPEN ] && [ "$MERGE" != true ]; then
+            MSG+=" Pull request #$PR stays open. The promote of Foundry $NEWEST merges it."
+          fi
+          if [ "${#PAIRS[@]}" -gt 0 ]; then
+            MSG+=" Also moved (same lite code, relay-tested on $BUILD): $(list "${PAIRS[@]%%=*}")."
+          fi
+          MSG+=" Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          .github/scripts/notify-discord.sh "$MSG"
+
+      - name: Post the failure to Discord
+        if: failure()
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_PIPELINE_WEBHOOK }}
+        run: |
+          .github/scripts/notify-discord.sh "quicksilvervtt-lite promote: the promote of Foundry $BUILD ($RELEASE_TAG) failed. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

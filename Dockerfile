@@ -38,10 +38,11 @@ ARG FOUNDRY_VERSION=13.351
 FROM node:22-bookworm AS builder
 
 WORKDIR /quicksilver/setup
-COPY setup/package.json setup/package-lock.json* ./
-RUN npm ci
-COPY setup/setup.ts setup/backup.ts setup/common.ts setup/bootstrap.ts setup/tsconfig.json ./
-RUN npx tsc && npm prune --omit=dev
+RUN corepack enable
+COPY setup/package.json setup/pnpm-lock.yaml setup/.npmrc ./
+RUN pnpm install --frozen-lockfile
+COPY setup/*.ts setup/tsconfig.json ./
+RUN pnpm exec tsc && pnpm prune --prod
 
 # ── Runtime stage ─────────────────────────────────────────────────────────────
 # No USER/WORKDIR overrides: felddy bases differ (v12: /home/foundry + root,
@@ -52,6 +53,12 @@ FROM felddy/foundryvtt:${FOUNDRY_VERSION}
 # Compiled setup script + its node_modules (classic-level N-API prebuild, unzipper)
 COPY --from=builder /quicksilver/setup/node_modules /quicksilver/setup/node_modules
 COPY --from=builder /quicksilver/setup/dist /quicksilver/setup/dist
+
+# Config schema at a fixed path, for tools that write foundry-config.json
+COPY setup/foundry-config.schema.json /quicksilver/foundry-config.schema.json
+
+# qsl config export / qsl config init
+COPY --chmod=755 qsl /usr/local/bin/qsl
 
 # Patch scripts, sourced (not executed) by felddy's entrypoint after Foundry is installed
 COPY --chmod=755 patches/ /quicksilver/patches/

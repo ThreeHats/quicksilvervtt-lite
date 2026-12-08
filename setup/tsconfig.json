@@ -9,5 +9,5 @@
     "skipLibCheck": true,
     "resolveJsonModule": true
   },
-  "include": ["setup.ts", "backup.ts", "common.ts", "bootstrap.ts"]
+  "include": ["setup.ts", "backup.ts", "common.ts", "bootstrap.ts", "versions.ts", "schema.ts", "gen-schema.ts", "cli.ts"]
 }

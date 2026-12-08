@@ -1,0 +1,3 @@
+#!/bin/sh
+# The lite command line tool: qsl config export, qsl config init.
+exec node /quicksilver/setup/dist/cli.js "$@"

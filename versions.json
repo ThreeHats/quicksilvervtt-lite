@@ -1,0 +1,26 @@
+{
+  "$comment": "Supported Foundry builds. The publish, watch, promote and test workflows read this file. `node` is the Node.js version the felddy base of that major bundles. `seen` is the UTC date the upstream check first found the build. Edit this file through a pull request. `.github/workflows/watch-upstream.yml` opens one when a new build appears.",
+  "policy": { "keepNewestPerMajor": 3 },
+  "majors": {
+    "11": { "supported": false, "node": 18 },
+    "12": { "supported": true, "node": 18 },
+    "13": { "supported": true, "node": 22 },
+    "14": { "supported": true, "node": 24 }
+  },
+  "builds": [
+    { "build": "14.371", "supported": true, "seen": "2026-11-30" },
+    { "build": "14.370", "supported": true, "seen": "2026-11-05" },
+    { "build": "14.369", "supported": true, "seen": "2026-10-16" },
+    { "build": "14.368", "supported": false, "seen": "2026-09-20" },
+    { "build": "14.367", "supported": false, "seen": "2026-08-19" },
+    { "build": "14.366", "supported": false, "seen": "2026-08-18" },
+    { "build": "14.365", "supported": false, "seen": "2026-07-18" },
+    { "build": "13.351", "supported": true, "seen": "2025-11-15" },
+    { "build": "13.350", "supported": true, "seen": "2025-10-03" },
+    { "build": "13.348", "supported": true, "seen": "2025-08-31" },
+    { "build": "12.343", "supported": true, "seen": "2025-05-12" },
+    { "build": "12.331", "supported": true, "seen": "2024-08-16" },
+    { "build": "12.330", "supported": true, "seen": "2024-07-26" },
+    { "build": "11.315", "supported": false, "seen": "2024-01-05" }
+  ]
+}

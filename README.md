@@ -51,8 +51,10 @@ FOUNDRY_PASSWORD=yourpassword
 FOUNDRY_ADMIN_KEY=changeme
 
 FOUNDRY_WORLD=my-world
-FOUNDRY_VERSION=13.351
 FOUNDRY_PORT=30000
+
+# Build argument, not a runtime setting. See "Building Locally" in README.md.
+FOUNDRY_VERSION=13.351
 ```
 
 ### `foundry-config.json` (optional)
@@ -83,6 +85,14 @@ Without a config file, the image creates a world named after `FOUNDRY_WORLD` usi
 ```
 
 Uncomment the volume mount in `docker-compose.yml` to use it.
+
+The image checks the config against [`setup/foundry-config.schema.json`](setup/foundry-config.schema.json) at each boot. When the file is not valid JSON, or does not match the schema, the boot stops, and the setup result file gives the reason. The image does not use a default world in its place. A key that the schema does not name is legal. Thus an older image accepts a config for a newer image. See [Config file contract](#config-file-contract).
+
+**`version`** (optional, on each `system`, `systems` or `modules` entry) pins the package version. A manifest URL such as `releases/latest/download/module.json` gives the version that it holds today. Thus a pin makes the run repeatable. The install fails when the manifest, or a copy that is already on disk, holds a different version.
+
+```json
+{ "manifest": "https://example.com/some-module/module.json", "version": "1.2.0" }
+```
 
 **`users`** (optional): pre-creates world users before first launch — useful for headless/automated logins. Each entry takes `name`, `role` (1=player, 2=trusted, 3=assistant GM, 4=GM; default 4), and an optional `password`. Passwords are hashed using the installed Foundry's own scheme. Omit `password` to make the user joinable with an **empty** password.
 
@@ -126,7 +136,7 @@ Notes:
 
 - The single-world shape (`world` + top-level `system`/`users`/`settings`) keeps working unchanged; `worlds` takes precedence when both are present. `system` and `systems` can be combined (they are concatenated).
 - Each world's `world.json` records the version of *its* system (matched by system id from the installed manifest). This metadata (`coreVersion`/`compatibility`/`systemVersion`) is written once when the world is first created and is not reconciled on later runs.
-- World ids must be unique and every entry needs an `id`; `title`/`system` are needed only to **create** a world, so an entry that just layers `users`/`settings` onto an [imported](#importing-an-existing-world) world needs only its `id`. Violations fail setup before anything is written.
+- World ids must be unique, and each entry needs an `id`. Setup needs `title` and `system` only to **create** a world. Thus an entry that only adds `users` or `settings` to an [imported](#importing-an-existing-world) world needs only its `id`. When an entry breaks these rules, setup stops before it writes anything.
 - Foundry still auto-launches only one world: whichever id `FOUNDRY_WORLD` names. The others are provisioned and selectable from the Setup screen (or launched by an orchestrator).
 - [Re-provisioning](#re-provisioning) applies per world — every world in the array is converged on its (merged) config on every start.
 
@@ -160,6 +170,36 @@ Bundles are installed **after** `modules`/dev modules and before world creation,
 - **Dedupe (first install wins).** A module already present — listed explicitly in `modules`, injected as a dev module, or a member of an earlier bundle — is skipped, so explicitly-listed modules win over bundle members and a module shared by two bundles installs once. Versions follow the same rule as `modules`: an already-present module is never re-downloaded to change its version.
 - **Per-member outcome.** Each member is installed and recorded individually (see [Setup Result File](#setup-result-file) — `steps.bundles`). A member that fails (e.g. a premium module whose download needs the operator's own Foundry auth) is recorded as failed and skipped — it does not abort the run, but it does set `success: false`. Only a bundle's members are installed; its wrapper module itself is not.
 
+#### Config file contract
+
+This section is for a tool that writes `foundry-config.json` for lite.
+
+**The schema file.** The schema is in three locations, and the three copies are the same:
+
+- In this repository: [`setup/foundry-config.schema.json`](setup/foundry-config.schema.json).
+- In each image: `/quicksilver/foundry-config.schema.json`.
+- As an asset of each lite GitHub release.
+
+`setup/schema.ts` is the source. `pnpm run schema` writes the JSON file from it.
+
+**`x-schema-version`.** The top level of the schema file has an integer `x-schema-version`. Today it is `1`. It increases only when a change can refuse a config that the previous version accepted. A new optional key does not change it. Thus a generator that writes for version `n` works with each image that has version `n`.
+
+**Validation.** Each boot checks the config against the schema of that image. A config that does not match stops the boot, and the setup result file gives the reason. There is no fallback to a default world. A key that the schema does not name is legal. Thus an older image accepts a config for a newer image.
+
+**`null` values.** A generator omits an optional value. quicksilvervtt-lite also reads `null` as an omitted value, but a standard validator of the schema file refuses `null`. Inside the free-form objects `settings` and `world.settings`, a `null` value stays, because a Foundry setting can be `null`. A `null` item in an array is an error.
+
+**The slug rule.** `world.id` and `world.system` must match `^(?!\.{1,2}$)[A-Za-z0-9_.-]+$`: letters, digits, `_`, `.` and `-`. The values `.` and `..` are refused, because the world id becomes a directory name under `Data/worlds/`. To make an id from a name, change it to lower case, change each space to `-`, and remove each other character that the rule refuses. For example, `"My World"` becomes `"my-world"`.
+
+**`qsl config init`** writes a new config that matches the schema. Run it in the container. This example writes the config to stdout, and the shell writes it to a file on the host:
+
+```bash
+docker compose exec -T foundry qsl config init --world "My World" > foundry-config.json
+```
+
+`--world` takes an id or a name. The command makes the id from a name with the slug rule, and writes the id to stderr. The world title is the `--world` value, unless you give `--title`. The system is `dnd5e` with the manifest for the Foundry major of the image, unless you give `--system` and `--system-manifest`. `--module <manifest-url>` adds a module, and you can give it more than one time. `--gm-password-file <path>` adds a `Gamemaster` user (role 4) with the password from that file. Use `-` to read the password from stdin. The file that `--out` writes has mode `0600`. The command does not replace a file that exists, unless you give `--force`. Without `--out`, the config goes to stdout.
+
+**`qsl config export`** writes the config of the last boot. This includes the config that lite made when there was no config file. A user that lite provisioned itself is not in the export. The export replaces each secret with `<redacted>`: the user passwords, `bundles[].token`, `backups.webhookUrl` and `bloatTracking.webhookUrl`. It does not redact other values. The values in `settings`, `world.settings` and `worlds[].settings` (for example, the API key of a module) and the manifest URLs (for example, a `?key=` parameter or a user name and password in the URL) stay as they are. Examine them before you share the export. A boot stops when a config holds `<redacted>`, thus put the real values back before you use the export. `--with-secrets` writes the secrets as they are. `--out <file>` writes a `0600` file and replaces a file that exists.
+
 ### Environment Variables
 
 | Variable | Description | Default |
@@ -171,12 +211,13 @@ Bundles are installed **after** `modules`/dev modules and before world creation,
 | `CONTAINER_CACHE` | Persisted path for the cached Foundry release zip — enables offline boot (see below) | felddy default (disabled unless set) |
 | `FOUNDRY_ADMIN_KEY` | Admin password for this instance | — |
 | `FOUNDRY_WORLD` | World ID to auto-launch | `my-world` |
-| `FOUNDRY_VERSION` | Full Foundry version (e.g. `13.351`) | `13.351` |
 | `FOUNDRY_PORT` | Host port to expose Foundry on | `30000` |
 | `QUICKSILVER_CONFIG` | Path to config file inside container | `/foundry-config.json` |
 | `FOUNDRY_DATA` | Foundry data directory | `/data` |
 
 All other `FOUNDRY_*` variables are passed through to felddy/foundryvtt.
+
+`FOUNDRY_VERSION` is a build argument, not a runtime variable. See [Building Locally](#building-locally).
 
 #### Release cache and offline boot
 
@@ -227,9 +268,11 @@ volumes:
   - ./my-forge-export.zip:/import/world.zip:ro
 ```
 
-Each world lands in `Data/worlds/<id>` (extracted via the zip's central directory, placed atomically, **never overwriting** an existing world) and is imported once per source. Each is reconciled against this image's Foundry build first: a different major, or a newer build than the image, fails the boot with the reason. Compatible worlds are stamped up to the running build (same generation, never a downgrade) so they auto-launch unattended. With no `foundry-config.json`, imported worlds are auto-provisioned — their system installed (dnd5e out of the box; add other systems' manifests to the config) and a passwordless `Gamemaster` added so you can log in (an imported world's original passwords can't be recovered). With a config, list the imported world's id to converge users/settings onto it.
+Each world goes to `Data/worlds/<id>`. Setup extracts it through the central directory of the zip and moves it into place in one step. It **never replaces** a world that exists. Each source is imported one time. When a part of a source does not import, the `import` step fails and the next boot imports that source again. First, setup compares each world with the Foundry build of this image. When the world is from a different major, or from a newer build than the image, the boot stops and gives the reason. Setup stamps each compatible world with the running build (in the same major, never to an older build). Thus the world starts without a click. When a stamp would make Foundry skip one of its core migrations, the world keeps its version and the `stamp` step fails.
 
-**Copying a full install.** Point `/import` at a whole Foundry data directory — another install, or another container's `/data` — and its systems and modules are copied in too, at their exact installed versions, along with the rest of `Data/` (uploads, asset libraries) that the worlds reference. A system or module needing a newer build than the target (its `compatibility.minimum`) fails the boot the same way, and on a version clash between sources the highest wins. A package dir that is a symlink (a dev checkout) is followed when its target is also mounted into the container.
+Without a `foundry-config.json`, setup provisions each world in the data directory. It installs their system. The default is dnd5e. To install a different system, add its manifest to the config. Only worlds that quicksilvervtt-lite imported also get a `Gamemaster` with an empty password, because nobody can recover the passwords of an imported world. Other worlds in the data directory keep their users. Setup creates this `Gamemaster` one time, at the first boot after the import, and records it in `.quicksilver-provision-state.json`. After that, a password that you set in Foundry stays, and a renamed or deleted `Gamemaster` does not come back. If you remove the provision state file, each imported `Gamemaster` gets an empty password again. With a config, add the id of the imported world to converge users and settings on it.
+
+**Copying a full install.** You can point `/import` at a full Foundry data directory, for example a different install or the `/data` of a different container. Then setup also copies its systems and modules at their installed versions, and the other content of `Data/` (uploads and asset libraries) that the worlds use. When a system or module needs a newer build than the image (its `compatibility.minimum`), the boot stops in the same way. When two sources have different versions of a package, setup uses the highest version. When a package directory is a symlink (for example a dev checkout), setup follows it if its target is also mounted in the container. Inside a world, a package or `Data/`, setup copies a symlink as a file only when its target is a file inside the import source. It skips each other symlink and writes a warning.
 
 The Forge exports reference art hosted at `assets.forge-vtt.com` that isn't in the zip. By default that art is downloaded into the world's `assets/forge/` and the references rewritten to the local copies, so the world renders without a Forge account; set `import.rewriteForgeAssets: false` (or `QUICKSILVER_KEEP_REMOTE_ASSETS=1`) to keep the remote URLs.
 
@@ -440,19 +483,49 @@ FOUNDRY_VERSION=13 docker compose build
 docker build --build-arg FOUNDRY_VERSION=13.351 -t quicksilvervtt-lite:13.351 .
 ```
 
-`FOUNDRY_VERSION` (build arg) is the felddy base tag — a major like `13` (tracks that major's latest build) or a full version like `13.351` (pins an exact build). Either keeps Node matched to Foundry.
+`FOUNDRY_VERSION` is a build argument. It is the felddy base tag: a major, for example `13` (the newest build of that major), or a full build, for example `13.351` (one exact build). Both forms keep the Node version correct for that Foundry build.
+
+The image holds the value of `FOUNDRY_VERSION`. A value that the container gets at run time goes to felddy, not to quicksilver. When that value is not the build in the image, felddy downloads that other Foundry build. Then the Node version of the image does not match the Foundry build. The compose file uses `FOUNDRY_VERSION` from `.env` for the base tag, for the image tag and in the container. Thus keep it equal to the build that you built.
 
 ## Published Tags
 
-Published to Docker Hub as `threehats/quicksilvervtt-lite`. CI builds one image per Foundry **major** (`11`–`14`); each is tagged both ways so you can float or pin:
+Docker Hub has the images as `threehats/quicksilvervtt-lite`. CI builds one image for each **supported Foundry build**. [`versions.json`](versions.json) gives the list: the newest 3 builds of each supported major. The publish, watch, promote and test workflows read this file. Each image is multi-arch (`linux/amd64` and `linux/arm64`), thus it runs on Apple Silicon and on ARM servers.
 
-| Tag | Meaning |
-|---|---|
-| `latest` | The highest published Foundry major (currently `14`, floating) |
-| `13` | Latest Foundry 13.x build (floating) |
-| `13.351` | The exact build that `13` currently resolves to |
-| `13-1.0.0` / `13.351-1.0.0` | Pinned to a specific quicksilvervtt-lite release |
+| Tag | Image | When the tag moves |
+|---|---|---|
+| `:<build>-pre`, for example `14.368-pre` | The newest candidate image of that build | Each time CI publishes a candidate of that build. |
+| `:<major>-pre`, for example `14-pre` | The newest candidate image of that major | Each time CI publishes a candidate of that major. |
+| `:<build>`, for example `14.368` | The approved image of that build | A new build gets this tag when CI publishes its first candidate. After that, the tag moves only after a maintainer approves the promote. |
+| `:<major>`, for example `14` | The approved image of the newest supported build of that major | Only after a maintainer approves the promote. |
+| `:latest` | The approved image of the newest supported build of the highest supported major | Only after a maintainer approves the promote. |
+| `:<build>-<rel>` and `:<major>-<rel>`, for example `13.351-0.6.0` and `13-0.6.0` | The image of one quicksilvervtt-lite release | Never. A release tag adds them. Only the newest build of a major gets `:<major>-<rel>`. |
 
-Images are multi-arch (`linux/amd64` and `linux/arm64`), so they run natively on Apple Silicon and ARM servers.
+How an image gets to `:<build>`, `:<major>` and `:latest`:
 
-The base is pinned per major because felddy bundles a specific Node.js version with each Foundry release (Foundry 13 → Node 22, Foundry 14 → Node 24) — pinning keeps Node matched and avoids felddy's version-mismatch warning. The full version in the tag is resolved automatically at build time from the felddy major tag, so there are no version numbers to maintain. Rebuilds happen on release tags and via manual workflow dispatch.
+1. Each day, the watch workflow looks for new Foundry builds. It also looks for a new felddy base for the newest build of each supported major. Each build that it finds is a candidate. A new build also gets a pull request that adds it to `versions.json`.
+2. CI publishes the candidate as `:<build>-pre` and `:<major>-pre`, and makes a GitHub pre-release.
+3. A relay integration run tests the candidate image.
+4. When the relay run passes, the promote workflow waits for the approval of a maintainer.
+5. After the approval, the promote points `:<build>` at the tested image. When `versions.json` gives the floating tags to that build, it also moves `:<major>` and `:latest`. The promote copies the tested image digest. It does not build the image again. The watch opens one `versions.json` pull request for each major. Only the promote of the newest build in that pull request merges it, thus no untested build gets into `versions.json`.
+
+A quicksilvervtt-lite release tag, for example `0.6.0`, goes through the same steps. For the newest build of each supported major, CI publishes `:<build>-pre`, `:<major>-pre`, `:<build>-<rel>` and `:<major>-<rel>`. For each other supported build, it publishes only `:<build>-<rel>`. The release tag moves no tag that users run. The approved promote of the newest build of a major also moves `:<build>` of each older build of that major to its `:<build>-<rel>` image, when that image exists. The relay run tested the release code only on the newest build of that major.
+
+The table shows the tags that `versions.json` gives to each build:
+
+<!-- versions:begin -->
+| Tags | Foundry build | Node |
+|---|---|---|
+| `latest`, `14`, `14.371` | 14.371 | 24 |
+| `14.370` | 14.370 | 24 |
+| `14.369` | 14.369 | 24 |
+| `13`, `13.351` | 13.351 | 22 |
+| `13.350` | 13.350 | 22 |
+| `13.348` | 13.348 | 22 |
+| `12`, `12.343` | 12.343 | 18 |
+| `12.331` | 12.331 | 18 |
+| `12.330` | 12.330 | 18 |
+<!-- versions:end -->
+
+A script writes that table. Run `node setup/dist/versions.js readme` after you change `versions.json`.
+
+The base image is pinned for each build, because felddy bundles one Node.js version with each Foundry release. The pin keeps the Node version correct and prevents the felddy version warning. When a build leaves the support window, its entry stays in `versions.json` with `"supported": false`. CI publishes no image for it, but `docker build --build-arg FOUNDRY_VERSION=<build>` still builds it.

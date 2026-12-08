@@ -200,3 +200,40 @@ test('convergence: changing the config password re-applies it and moves the fing
   assert.notEqual(doc.password, 'in-app-changed-hash'); // config password overwrote the in-app one
   assert.notEqual(await fingerprintOf('gm'), fpBefore); // fingerprint moved with the changed password
 });
+
+test('convergence: a user with no role in the config keeps a role set in Foundry', async () => {
+  cfg.users.push({ name: 'npc', password: 'n1' });
+  assert.equal(steps(await provision()).users.created, 1);
+  assert.equal((await readUser('npc')).doc.role, 4);
+
+  const npc = await readUser('npc');
+  await withUsersDb(db => db.put(npc.dbKey, JSON.stringify({ ...npc.doc, role: 1 })));
+  const u = steps(await provision()).users;
+  assert.equal(u.updated, 0);
+  assert.equal((await readUser('npc')).doc.role, 1);
+});
+
+test('convergence: a password reset also resets a role that the config does not set', async () => {
+  cfg.users[2].password = 'n2';
+  const u = steps(await provision()).users;
+  assert.equal(u.updated, 1);
+  assert.equal((await readUser('npc')).doc.role, 4);
+});
+
+test('license: a stored key in another format is not signed again', async () => {
+  await mkdir(join(DATA, 'Config'), { recursive: true });
+  const stored = { host: os.hostname(), license: 'abcd-efgh-ijkl-mnop-qrst-uvwx', version: '11.293', signature: 'sig' };
+  await writeFile(join(DATA, 'Config', 'license.json'), JSON.stringify(stored));
+  process.env.FOUNDRY_LICENSE_KEY = ' ABCDEFGH IJKLMNOP-QRSTUVWX ';
+  const realFetch = global.fetch;
+  global.fetch = async () => { throw new Error('signed again'); };
+  try {
+    const result = await setup.main();
+    assert.equal(result.steps.eula.status, 'ok', result.steps.eula.error);
+    assert.equal(result.steps.eula.detail, 'already signed');
+  } finally {
+    global.fetch = realFetch;
+    delete process.env.FOUNDRY_LICENSE_KEY;
+  }
+  assert.deepEqual(JSON.parse(await readFile(join(DATA, 'Config', 'license.json'), 'utf8')), stored);
+});

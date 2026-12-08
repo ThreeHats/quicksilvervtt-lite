@@ -1,25 +1,106 @@
 name: Build and Publish
 
+# A release-tag push publishes the release on the -pre path. The newest build of
+# each major gets :<build>-pre, :<major>-pre and the release-suffixed tags, and
+# the relay tests its digest. Each other build gets only :<build>-<rel>. No
+# tag push moves :<build>, :<major> or :latest. The approved promote does that.
+#
+# Channel `pre` publishes one candidate build for the relay run. Channel
+# `release` is the manual path, for a repair. It moves the floating tags at once.
+
 on:
   push:
     tags:
       - "[0-9]+.[0-9]+.[0-9]+"
   workflow_dispatch:
+    inputs:
+      builds:
+        description: "Space-separated Foundry builds to publish (default: every supported build)"
+        required: false
+        type: string
+      channel:
+        description: "release: :<build>, :<major> and :latest. pre: one build, -pre tags only. Do not use pre for an older build while a watch/foundry-* build of that major waits. It moves :<major>-pre back"
+        required: false
+        type: choice
+        options:
+          - release
+          - pre
+        default: release
+  workflow_call:
+    inputs:
+      builds:
+        required: false
+        type: string
+      channel:
+        required: false
+        type: string
+        default: release
+    outputs:
+      digests:
+        description: "JSON list of {build, digest} for each image that got :<build>-pre"
+        value: ${{ jobs.collect.outputs.digests }}
+    secrets:
+      DOCKER_HUB_USERNAME:
+        required: true
+      DOCKER_HUB_TOKEN:
+        required: true
+      PIPELINE_APP_ID:
+        required: false
+      PIPELINE_APP_PRIVATE_KEY:
+        required: false
+      DISCORD_PIPELINE_WEBHOOK:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  REPO: threehats/quicksilvervtt-lite
 
 jobs:
-  build-and-push:
+  # versions.json is the contract. It names which builds to publish, and which of
+  # them carry the floating :<major> and :latest tags. `versions.js matrix`
+  # answers both, so the tag rules live in tested code and not in this file.
+  prepare:
     runs-on: ubuntu-latest
-    env:
-      # The image that :latest points at. With per-major images "latest" is
-      # ambiguous, so it is pinned here to the highest major in the matrix —
-      # keep in sync when a new Foundry major is added below.
-      HIGHEST_MAJOR: "14"
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      channel: ${{ steps.matrix.outputs.channel }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          package_json_file: setup/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: setup/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: setup
+      - run: pnpm run build
+        working-directory: setup
+      - id: matrix
+        env:
+          BUILDS: ${{ inputs.builds }}
+          CHANNEL: ${{ github.event_name == 'push' && 'tag' || inputs.channel || 'release' }}
+        run: |
+          read -ra BUILD_LIST <<< "$BUILDS"
+          REL=""
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then REL=$GITHUB_REF_NAME; fi
+          MATRIX=$(node setup/dist/versions.js matrix "--channel=$CHANNEL" "--release=$REL" "${BUILD_LIST[@]}")
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+          echo "$MATRIX"
+
+  build-and-push:
+    needs: prepare
+    runs-on: ubuntu-latest
     strategy:
+      # One bad build must not cancel the rest of the set.
+      fail-fast: false
       matrix:
-        # Foundry MAJOR versions only — felddy keeps each major tag pointed at its
-        # latest build, so there are no full version numbers to maintain here. The
-        # exact build is resolved from the felddy image at build time (below).
-        major: ["11", "12", "13", "14"]
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
 
@@ -36,51 +117,174 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # Read the exact Foundry build that felddy:${major} currently resolves to,
-      # so we can tag the image with both the major and the full version.
-      - name: Resolve full Foundry version
-        id: resolve
-        run: |
-          docker pull -q "felddy/foundryvtt:${{ matrix.major }}"
-          FULL=$(docker inspect "felddy/foundryvtt:${{ matrix.major }}" \
-            --format '{{range .Config.Env}}{{println .}}{{end}}' \
-            | sed -n 's/^FOUNDRY_VERSION=//p')
-          if [ -z "$FULL" ]; then echo "Could not resolve full version" >&2; exit 1; fi
-          echo "full=$FULL" >> "$GITHUB_OUTPUT"
-          echo "Resolved felddy:${{ matrix.major }} -> $FULL"
-
-      # Build the tag list: always :major and :full; :latest for the highest
-      # major only; add release-suffixed tags only when triggered by a version
-      # tag push.
+      # A candidate gets :<build> only when no image has that tag yet. Thus a
+      # rebuild never moves a tag that users run before the approval. Any error
+      # other than "not found" stops the job, so it cannot push :<build> by mistake.
       - name: Compute image tags
         id: tags
+        env:
+          BUILD: ${{ matrix.build }}
+          TAGS: ${{ toJSON(matrix.tags) }}
+          BUILD_TAG_IF_NEW: ${{ matrix.buildTagIfNew }}
         run: |
-          REPO=threehats/quicksilvervtt-lite
-          MAJOR=${{ matrix.major }}
-          FULL=${{ steps.resolve.outputs.full }}
           {
             echo "tags<<EOF"
-            echo "$REPO:$MAJOR"
-            echo "$REPO:$FULL"
-            if [ "$MAJOR" = "$HIGHEST_MAJOR" ]; then
-              echo "$REPO:latest"
-            fi
-            if [ "${{ github.ref_type }}" = "tag" ]; then
-              REL=${GITHUB_REF#refs/tags/}
-              echo "$REPO:$MAJOR-$REL"
-              echo "$REPO:$FULL-$REL"
+            jq -r --arg repo "$REPO" '.[] | "\($repo):\(.)"' <<< "$TAGS"
+            if [ "$BUILD_TAG_IF_NEW" = "true" ]; then
+              if OUT=$(docker buildx imagetools inspect "$REPO:$BUILD" 2>&1); then
+                echo "$REPO:$BUILD exists. It moves only in the approved promote." >&2
+              elif grep -q "not found" <<< "$OUT"; then
+                echo "$REPO:$BUILD"
+              else
+                echo "$OUT" >&2
+                exit 1
+              fi
             fi
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Build and push (Foundry ${{ matrix.major }})
+      # The watch compares this label with the current felddy digest to find a
+      # new base for a build.
+      - name: Read the felddy base digest
+        id: base
+        env:
+          BUILD: ${{ matrix.build }}
+        run: |
+          DIGEST=$(docker buildx imagetools inspect "felddy/foundryvtt:$BUILD" --format '{{.Manifest.Digest}}')
+          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "felddy/foundryvtt:$BUILD gave no digest: $DIGEST" >&2
+            exit 1
+          fi
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+      # The cache scope stays per major, not per build. Every build of one major
+      # shares each layer below the Foundry download.
+      - name: Build and push (Foundry ${{ matrix.build }})
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
           platforms: linux/amd64,linux/arm64
           build-args: |
-            FOUNDRY_VERSION=${{ matrix.major }}
+            FOUNDRY_VERSION=${{ matrix.build }}
           tags: ${{ steps.tags.outputs.tags }}
+          labels: |
+            org.opencontainers.image.base.digest=${{ steps.base.outputs.digest }}
           cache-from: type=gha,scope=foundry-${{ matrix.major }}
           cache-to: type=gha,mode=max,scope=foundry-${{ matrix.major }}
+
+      # A matrix job output keeps the value of one row only. Thus each row
+      # that the relay tests writes its digest to an artifact.
+      - name: Record the digest
+        if: matrix.pre
+        env:
+          BUILD: ${{ matrix.build }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          jq -n --arg build "$BUILD" --arg digest "$DIGEST" '{build: $build, digest: $digest}' > "digest-$BUILD.json"
+
+      - name: Upload the digest
+        if: matrix.pre
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.build }}
+          path: digest-${{ matrix.build }}.json
+          retention-days: 7
+
+  collect:
+    needs: [prepare, build-and-push]
+    if: needs.prepare.outputs.channel != 'release'
+    runs-on: ubuntu-latest
+    outputs:
+      digests: ${{ steps.list.outputs.digests }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - id: list
+        run: |
+          DIGESTS=$(jq -cs 'sort_by(.build)' digests/*.json)
+          jq -e 'length > 0 and all(.[]; .digest | test("^sha256:[0-9a-f]{64}$"))' <<< "$DIGESTS" > /dev/null
+          echo "digests=$DIGESTS" >> "$GITHUB_OUTPUT"
+          echo "$DIGESTS"
+
+  release:
+    needs: collect
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # It stays a pre-release until the promote of each major is approved.
+      - name: Create the GitHub pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" -R "$GITHUB_REPOSITORY" --prerelease --verify-tag --title "$TAG" setup/foundry-config.schema.json
+
+  dispatch:
+    needs: [collect, release]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    environment: pipeline
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
+        with:
+          app-id: ${{ secrets.PIPELINE_APP_ID }}
+          private-key: ${{ secrets.PIPELINE_APP_PRIVATE_KEY }}
+          owner: ThreeHats
+          repositories: qsl-pipeline
+          permission-contents: write
+
+      - name: Ask the pipeline to test each digest
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          DIGESTS: ${{ needs.collect.outputs.digests }}
+          TAG: ${{ github.ref_name }}
+          LITE_RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mapfile -t ROWS < <(jq -c '.[]' <<< "$DIGESTS")
+          for ROW in "${ROWS[@]}"; do
+            jq -n --argjson row "$ROW" --arg tag "$TAG" --arg sha "$GITHUB_SHA" --arg run "$LITE_RUN" '{
+              event_type: "lite-prerelease",
+              client_payload: {build: $row.build, digest: $row.digest, lite_sha: $sha, release_tag: $tag, pr: "", lite_run: $run}
+            }' | gh api repos/ThreeHats/qsl-pipeline/dispatches --input -
+            echo "Sent lite-prerelease for $(jq -r .build <<< "$ROW")"
+          done
+
+      - name: Post to Discord
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_PIPELINE_WEBHOOK }}
+          DIGESTS: ${{ needs.collect.outputs.digests }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          BUILDS=$(jq -r 'map(.build) | join(", ")' <<< "$DIGESTS")
+          .github/scripts/notify-discord.sh "quicksilvervtt-lite $TAG: pre-release published. Relay test requested for $BUILDS. Release: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG"
+
+  # A tag push that stops before the dispatch would otherwise say nothing.
+  notify-failure:
+    needs: [prepare, build-and-push, collect, release, dispatch]
+    if: failure() && github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_PIPELINE_WEBHOOK }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          .github/scripts/notify-discord.sh "quicksilvervtt-lite $TAG: the release publish failed. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"

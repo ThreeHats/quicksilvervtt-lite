@@ -3,7 +3,9 @@ name: Test
 on:
   push:
     branches: [main]
-    tags: ['*']
+    # Release tags only. A watch pre-release tag (foundry-<build>-<run>) gets
+    # its boot from the relay run.
+    tags: ['[0-9]+.[0-9]+.[0-9]+']
   pull_request:
   workflow_dispatch:
 
@@ -15,8 +17,129 @@ jobs:
         working-directory: setup
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          package_json_file: setup/package.json
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: npm ci
-      - run: npm test
+          cache: pnpm
+          cache-dependency-path: setup/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+
+  # A push to main boots the image only when it changed a file that goes into
+  # the image. Each boot is a Foundry download.
+  image-paths:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "$BEFORE" "$GITHUB_SHA" | grep -qE '^(setup/|patches/|Dockerfile$|quicksilver-entrypoint\.sh$)'; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # One supported build, built and booted far enough to read the setup result.
+  # The full supported set stays the watch job's work. A full set on each push is
+  # too slow, and it downloads one Foundry zip per build.
+  image-boot:
+    needs: image-paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # One boot at a time, so two runs never ask foundryvtt.com for a zip at once.
+    concurrency:
+      group: image-boot
+      cancel-in-progress: false
+    # A pull request from a fork has no Foundry credentials, so it cannot boot.
+    # A watch pull request gets its boot from the relay run.
+    if: >-
+      !cancelled() && needs.image-paths.result != 'failure' &&
+      (github.event_name != 'push' || github.ref != 'refs/heads/main' || needs.image-paths.outputs.changed == 'true') &&
+      (github.event_name != 'pull_request' ||
+        (github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.head_ref, 'watch/')))
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          package_json_file: setup/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: setup/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+        working-directory: setup
+      - run: pnpm run build
+        working-directory: setup
+
+      - name: Pick the build
+        id: pick
+        run: |
+          BUILD=$(node setup/dist/versions.js latest)
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          echo "Foundry $BUILD"
+
+      # amd64 only, and no push: this checks the Dockerfile, not the release.
+      - name: Build the image
+        run: docker build --build-arg "FOUNDRY_VERSION=${{ steps.pick.outputs.build }}" -t qsl-lite:ci .
+
+      # foundryvtt.com answers a repeated download with a 429, so the job keeps
+      # the release zip between runs and the entrypoint boots from it.
+      - uses: actions/cache@v4
+        with:
+          path: foundry-cache
+          key: foundry-zip-${{ steps.pick.outputs.build }}
+
+      - name: Boot it and read the setup result
+        env:
+          FOUNDRY_USERNAME: ${{ secrets.FOUNDRY_USERNAME }}
+          FOUNDRY_PASSWORD: ${{ secrets.FOUNDRY_PASSWORD }}
+          FOUNDRY_LICENSE_KEY: ${{ secrets.FOUNDRY_LICENSE_KEY }}
+        run: |
+          if [ -z "$FOUNDRY_USERNAME" ] && [ -z "$FOUNDRY_LICENSE_KEY" ]; then
+            echo "::warning::No Foundry credentials — the image built, but it was not booted."
+            exit 0
+          fi
+          # The container runs as its own uid and writes the cached zip here.
+          mkdir -p foundry-cache && chmod 777 foundry-cache
+          docker run -d --name qsl \
+            -e FOUNDRY_USERNAME -e FOUNDRY_PASSWORD -e FOUNDRY_LICENSE_KEY \
+            -e CONTAINER_CACHE=/cache -e FOUNDRY_WORLD=ci-world \
+            -v "$PWD/foundry-cache:/cache" \
+            qsl-lite:ci
+
+          # docker cp needs no binary inside the container, so it works on every
+          # felddy base. Setup writes the file on success and on failure alike.
+          for _ in $(seq 1 90); do
+            docker cp qsl:/data/.quicksilver-setup-result.json result.json 2>/dev/null && break
+            [ "$(docker inspect -f '{{.State.Running}}' qsl)" = "true" ] || break
+            sleep 10
+          done
+
+          if [ ! -f result.json ]; then
+            echo "::error::The container never wrote .quicksilver-setup-result.json"
+            exit 1
+          fi
+          cat result.json
+          # shellcheck disable=SC2016
+          node -e '
+            const r = JSON.parse(require("fs").readFileSync("result.json", "utf8"));
+            if (!r.success) { console.error(`setup failed: ${r.error}`); process.exit(1); }
+            console.log(`Foundry ${r.foundryVersion}, world(s) ${r.worldIds.join(", ")}`);
+          '
+
+      - name: Container log
+        if: always()
+        run: docker logs qsl 2>&1 || true

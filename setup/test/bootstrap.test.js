@@ -1,6 +1,7 @@
 // Import (bootstrap) tests. Env is set before requiring the compiled modules so
 // their path constants resolve into throwaway dirs. Covers placing a world from a
-// directory and a zip source, skip-if-present, idempotency, and configFromImport.
+// directory and a zip source, skip-if-present, idempotency, importedWorldIds,
+// configFromImport, listWorlds and the core migration guard.
 'use strict';
 
 const { test, before, after } = require('node:test');
@@ -64,14 +65,54 @@ test('a second run re-imports nothing, even after a placed world is deleted (sta
   await assert.rejects(stat(join(DATA, 'Data', 'worlds', 'w1')));
 });
 
-test('configFromImport derives worlds, the dnd5e system, and a joinable GM', () => {
+test('configFromImport derives worlds, the dnd5e system, and a joinable GM for imported worlds only', () => {
   const cfg = setup.configFromImport(
-    [{ id: 'rotfm', title: 'RotFM', system: 'dnd5e', source: 'x.zip' }],
+    [
+      { id: 'rotfm', title: 'RotFM', system: 'dnd5e', source: 'x.zip' },
+      { id: 'local', title: 'Local', system: 'dnd5e' },
+    ],
     { major: '13', full: '13.351' },
+    new Set(['rotfm']),
   );
-  assert.deepEqual(cfg.worlds, [{ id: 'rotfm', title: 'RotFM', system: 'dnd5e' }]);
+  assert.deepEqual(cfg.worlds, [
+    { id: 'rotfm', title: 'RotFM', system: 'dnd5e', users: [{ name: 'Gamemaster', provisionOnce: true }] },
+    { id: 'local', title: 'Local', system: 'dnd5e' },
+  ]);
+  assert.equal(cfg.systems.length, 1);
   assert.match(cfg.systems[0].manifest, /dnd5e/);
-  assert.deepEqual(cfg.users, [{ name: 'Gamemaster' }]);
+  assert.equal(cfg.users, undefined);
+});
+
+test('configFromImport adds a FOUNDRY_WORLD that is not on disk, with the dnd5e system', () => {
+  const version = { major: '13', full: '13.351' };
+  const cfg = setup.configFromImport([{ id: 'w', title: 'W', system: 'pf2e' }], version, new Set(), 'new-world');
+  assert.deepEqual(cfg.worlds.map(w => w.id), ['w', 'new-world']);
+  assert.deepEqual(cfg.worlds[1], { id: 'new-world', title: 'My World', system: 'dnd5e' });
+  assert.equal(cfg.systems.length, 1);
+  assert.match(cfg.systems[0].manifest, /dnd5e/);
+
+  const onDisk = setup.configFromImport([{ id: 'w', title: 'W', system: 'dnd5e' }], version, new Set(), 'w');
+  assert.deepEqual(onDisk.worlds.map(w => w.id), ['w']);
+  assert.equal(onDisk.systems.length, 1);
+
+  assert.deepEqual(setup.configFromImport([{ id: 'w', title: 'W', system: 'dnd5e' }], version, new Set()).worlds.map(w => w.id), ['w']);
+});
+
+test('importedWorldIds: the union of placed worlds; a source with no worlds array counts as empty', async () => {
+  const ids = await boot.importedWorldIds();
+  assert.deepEqual([...ids].sort(), ['w1', 'w2']);
+
+  const statePath = join(DATA, '.quicksilver-import-state.json');
+  const saved = await readFile(statePath, 'utf8');
+  try {
+    const state = JSON.parse(saved);
+    state.sources.partial = { at: 'x' };
+    state.sources.broken = null;
+    await writeFile(statePath, JSON.stringify(state));
+    assert.deepEqual([...await boot.importedWorldIds()].sort(), ['w1', 'w2']);
+  } finally {
+    await writeFile(statePath, saved);
+  }
 });
 
 test('rewriteForgeAssets: downloads Forge CDN refs into assets/forge and rewrites the DB', async () => {
@@ -97,4 +138,50 @@ test('rewriteForgeAssets: downloads Forge CDN refs into assets/forge and rewrite
   assert.equal(doc.img, local);
   assert.equal(doc.prototypeToken.texture.src, local);
   assert.ok((await stat(join(wdir, 'assets', 'forge', 'abc123', 'tokens', 'goblin.webp'))).isFile());
+});
+
+// The shape of dist/migrations.mjs in Foundry 14.371: minified functions with
+// braces, then the table. The table is copied from that file.
+const REAL_MIGRATIONS = 'import path from"node:path";import{DOCUMENT_OWNERSHIP_LEVELS}from"../common/constants.mjs";'
+  + 'async function migrateDeleteFOW(e){const t=path.join(e.path,"data","fog.db");fs.existsSync(t)&&(global.logger.info("Deleting legacy FogExploration database."),fs.unlinkSync(t))}'
+  + 'async function migrateDeleteDrawings(e){const t=path.join(e.path,"data","drawings"),i=fs.existsSync(t);i&&fs.rmSync(t,{recursive:!0})}'
+  + 'export default{"0.7.3":[migrateDeleteFOW],"0.8.7":[migrateSceneDefaultPermission],9.224:[migrateChatMessages],12:[migrateDeleteDrawings]};';
+
+async function appWithMigrations(name, text) {
+  const dir = join(ROOT, name);
+  await mkdir(join(dir, 'dist'), { recursive: true });
+  if (text !== null) await writeFile(join(dir, 'dist', 'migrations.mjs'), text);
+  return dir;
+}
+
+test('coreMigrationKeys: quoted and bare keys; a missing or unparsable file gives null', async () => {
+  assert.deepEqual(await boot.coreMigrationKeys(await appWithMigrations('mig-real', REAL_MIGRATIONS)), ['0.7.3', '0.8.7', '9.224', '12']);
+  assert.equal(await boot.coreMigrationKeys(await appWithMigrations('mig-none', null)), null);
+  assert.equal(await boot.coreMigrationKeys(await appWithMigrations('mig-bad', 'export default migrations;\n')), null);
+  assert.equal(await boot.coreMigrationKeys(await appWithMigrations('mig-empty', 'export default{};\n')), null);
+});
+
+test('skippedMigration: only a key K with from < K <= to counts', async () => {
+  const real = await boot.coreMigrationKeys(await appWithMigrations('mig-real14', REAL_MIGRATIONS));
+  assert.equal(boot.skippedMigration(real, '14.360', '14.371'), null);
+  assert.equal(boot.skippedMigration(real, '12.331', '12.343'), null, 'the bare major key 12 is older than each build of 12');
+  const keys = await boot.coreMigrationKeys(await appWithMigrations('mig-14365', REAL_MIGRATIONS.replace('12:[', '"14.365":[migrateX],12:[')));
+  assert.equal(boot.skippedMigration(keys, '14.360', '14.367'), '14.365');
+  assert.equal(boot.skippedMigration(keys, '14.360', '14.365'), '14.365', 'K = to counts');
+  assert.equal(boot.skippedMigration(keys, '14.365', '14.367'), null, 'K = from has run');
+  assert.equal(boot.skippedMigration(keys, '14.366', '14.367'), null);
+});
+
+test('listWorlds: the .partial and .old dirs of an interrupted copy are not worlds', async () => {
+  for (const name of ['w9.partial', 'w9.old']) {
+    await mkdir(join(DATA, 'Data', 'worlds', name), { recursive: true });
+    await writeFile(join(DATA, 'Data', 'worlds', name, 'world.json'), worldJson('w9', 'mygame'));
+  }
+  try {
+    const ids = (await boot.listWorlds()).map(w => w.id);
+    assert.ok(ids.includes('w2'));
+    assert.ok(!ids.some(id => id.startsWith('w9')), ids.join(','));
+  } finally {
+    for (const name of ['w9.partial', 'w9.old']) await rm(join(DATA, 'Data', 'worlds', name), { recursive: true, force: true });
+  }
 });
